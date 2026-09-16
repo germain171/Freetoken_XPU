@@ -62,6 +62,19 @@ def default_device_type() -> str | None:
     return None
 
 
+def pdl_launch_kwargs(enabled: bool) -> dict:
+    """Extra kwargs for a Triton kernel[grid](...) call that enables PDL at the
+    launch level (as opposed to a kernel-body tl.constexpr of the same name,
+    which is a normal argument and doesn't need this).
+
+    ``launch_pdl`` is a CUDA-only special-cased Triton launcher option, not a
+    universal one -- confirmed live: Intel's XPU backend raises
+    "Keyword argument launch_pdl was specified but unrecognised" if it's
+    passed at all, even as False. So it must be omitted entirely off CUDA,
+    not just set to a falsy value."""
+    return {"launch_pdl": enabled} if torch.cuda.is_available() else {}
+
+
 @functools.cache
 def device_capability() -> tuple[int, int]:
     """Compute capability of the current device as (major, minor); (0, 0) without CUDA."""
