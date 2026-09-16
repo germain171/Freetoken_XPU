@@ -495,3 +495,116 @@ Triton/Intel bug (`moe_align.py`'s large path -- `_moe_align_small` remains
 open, tracked). The precise remaining scope, with nothing vague about it:
 `moe_align.py`'s `_moe_align_small`, and two narrower `attention.py` gaps
 (`k_extend`/`v_extend` split kernel, `block_ends`).
+
+## Milestone 3 — DONE: first real end-to-end generation on Intel XPU
+
+Everything up to here was kernel-level: real hardware, but each Triton file
+tested in isolation, never through the actual engine. This milestone is the
+first real prefill + decode through `freetoken.llm.LLM` (the same code path
+`ft serve` uses) on the Arc B60 -- a tiny (2-layer, hidden_size=256,
+head_dim=64) Llama config with random weights, `cuda_graph_max_bs=0` (CUDA
+graph capture is genuinely out of scope -- it self-disables cleanly at this
+setting; see below). Kernel path selection needed no code change: as long as
+`flashinfer`/`sgl_kernel`/`vllm` are absent (they wouldn't build without nvcc
+anyway), every one of this repo's `is_flashinfer_installed()`-style switches
+already falls to the Triton kernels this port verified in Milestones 0-2.
+
+**The real work was everywhere else.** Six separate blockers, found one at a
+time by actually running the engine and reading the next traceback, not by
+grepping for `torch.cuda` up front (that list existed too, but it undersold
+how much of the *hot path* was affected). In the order hit:
+
+1. **`Engine.__init__`/`Scheduler.__init__` hardcode `torch.cuda.Stream`/
+   `torch.cuda.set_stream`.** Runs on every engine boot, no way around it.
+   Added `kernel/backend.py::device_module(device)` -- returns
+   `getattr(torch, device.type)` -- and confirmed directly on this hardware
+   that `torch.xpu` mirrors `torch.cuda`'s API exactly for every call this
+   port needed: `Stream`, `Event` (including `enable_timing`/`elapsed_time`),
+   `stream()`, `set_stream()`, `current_stream()`, `synchronize()`,
+   `mem_get_info()`, `empty_cache()`, `reset_peak_memory_stats()`. Not an
+   assumption -- each one was tried standalone before touching engine code.
+   Fixed every hardcoded call site through this one seam: `engine.py`'s
+   stream/event creation, `_sync_get_memory` (also hardcoded, and on the
+   __init__ path via free-memory sizing), the rebuild-cache sync, the
+   `forward_batch`/`_warmup_prefill` stream assert and timing events, and the
+   matching set in `scheduler.py` (stream creation, the overlap-scheduling
+   stream assert in `run_forever` -- the actual serving loop's default path
+   -- and `shutdown`). `engine/graph.py::get_free_memory` (called
+   unconditionally at startup regardless of graph settings) got the same
+   fix. `GraphRunner`'s actual `torch.cuda.CUDAGraph()`/`torch.cuda.graph()`
+   capture internals were deliberately left untouched -- capturing real CUDA
+   graphs on a different vendor's hardware is a separate, later piece of
+   work, not this milestone's scope, and it already self-disables cleanly at
+   `cuda_graph_max_bs=0` before touching any CUDA-only call.
+2. **`nvtx_annotate` (every model layer's forward is decorated with it) and
+   one duplicate raw `torch.cuda.nvtx.range()` call in `engine/sample.py`**
+   crashed immediately (`RuntimeError: NVTX functions not installed`) --
+   Nsight/CUDA-only profiling markers, no XPU equivalent. Fixed by having
+   the decorator return the undecorated function off CUDA (checked once at
+   decoration time, so non-CUDA backends pay zero per-call overhead for a
+   profiling feature they can't use), and by deleting the `sample.py`
+   duplicate outright -- it was re-annotating the same call the decorator
+   already covered, not doing anything the decorator didn't.
+3. **`kernel/index.py`'s embedding gather** (`VocabParallelEmbedding.forward`,
+   the literal first op of every model's forward pass) always used a
+   `tvm_ffi`-JIT-compiled raw CUDA `.cu` kernel, unconditionally -- unlike
+   every other kernel in this codebase, this one had no
+   `is_flashinfer_installed()`-style switch and no Triton port at all.
+   Fixed with a plain-ATen fallback (`index_select` is already a native,
+   efficient gather on every backend; this needed no hand-written kernel),
+   including the TP vocab-shard masking (`vocab_range`) the CUDA kernel
+   implements, not just the common single-GPU case.
+4. **`kernel/store.py`'s KV-cache store** (`mha_pool.py`'s `store_cache`,
+   called on every prefill/decode step) -- the identical pattern: a raw
+   CUDA `.cu` JIT kernel with no fallback. Fixed with `index_copy_`, a
+   native per-row scatter on every backend.
+5. **A dependency trap, not a code bug**: installing `flashlib==0.3.0`
+   (a real, pinned `pyproject.toml` dependency, needed to even import
+   `freetoken.layers`) pulled in `triton-windows` as a transitive
+   dependency, which silently overwrote the Intel-patched `triton-xpu`
+   package's files in-place (`ImportError: cannot import name 'intel' from
+   triton._C.libtriton`) -- a working Triton install was reduced to a
+   CUDA/CPU-only one with no error at install time. Fixed by uninstalling
+   both and reinstalling `triton-xpu==3.8.0` explicitly from
+   `https://download.pytorch.org/whl/xpu` (the index `torch==2.14.0+xpu`
+   itself depends on it from). Worth remembering for any fresh venv on this
+   port: installing an unrelated pinned dependency can silently break the
+   Intel Triton backend if that dependency's own dependency tree pulls in a
+   same-named-but-different `triton` package.
+6. **`kernel/radix.py`'s `fast_compare_key`** (the radix prefix-cache's
+   common-prefix-length lookup, hit on every finished request) failed to
+   build -- not a CUDA/XPU issue at all, this is a pure-CPU `tvm_ffi` AOT
+   C++ extension (`radix.cpp`), but the native build itself failed on this
+   machine (`vswhere.exe` not on PATH from a manually-reconstructed MSVC
+   environment). Rather than require a perfectly working native toolchain
+   just to start the engine, `_load_radix_module()` now catches any build
+   failure and falls back to a pure-Python/Torch implementation of the same
+   common-prefix-length contract. A robustness fix applicable to any
+   platform, not an Intel-specific one -- found here because this was the
+   first time this port ran a request all the way to completion (the
+   lookup only fires when a finished request's tokens get cached).
+
+**Result**: a real prompt, tokenized, prefilled, decoded token-by-token via
+the Triton sampling kernels from Milestone 2, through the real scheduler's
+overlap loop, radix prefix cache, and paged KV cache, entirely on the Arc
+B60. Output text is gibberish, as expected -- the test model has random
+(untrained) weights; that's a correctness non-goal here. What mattered was
+every non-Triton piece of the serving stack (stream/event handling, the
+embedding table, the KV-cache write, the prefix-cache bookkeeping) running
+without a single crash, silent wrong-answer, or CUDA-only code path left
+in the hot loop. Tests: `tests/kernels/test_backend.py` (`device_module`),
+`tests/kernels/test_index_xpu.py`, `tests/kernels/test_store_xpu.py`,
+`tests/kernels/test_radix_compare.py`.
+
+**Deliberately out of scope, and worth being honest about**: CUDA graph
+capture (`engine/graph.py`'s `GraphRunner` internals) on non-CUDA hardware;
+`ft checkpoint`'s FTW conversion path (`checkpoint/convert.py:197` hardcodes
+`cuda:0` -- skippable for now since the loader auto-detects raw HF
+safetensors, so conversion is optional, not required, to serve a model);
+and every model-specific CUDA-only path outside a plain dense (non-MoE,
+non-hybrid-attention) architecture's hot path -- `deepseek_v4`, `gemma4`'s
+GGUF loader, `glm5_next`/`glm_moe_dsa`'s SWA/DSA pools, `qwen4_exp`'s
+expert-offload prefetch streams, and vision-encoder weight streaming
+(`models/weight_stream.py`) all still assume CUDA and were not touched --
+each is real, separate follow-up work, not silently broken by this
+milestone.
