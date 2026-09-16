@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Freetoken Chat</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg-0: #08090d;
+    --bg-1: #0e1016;
+    --glow-a: #3b5bff;
+    --glow-b: #7a4dff;
+    --glow-c: #1fb37a;
+    --glass-fill: rgba(255, 255, 255, 0.055);
+    --glass-fill-strong: rgba(255, 255, 255, 0.09);
+    --glass-border: rgba(255, 255, 255, 0.10);
+    --glass-border-strong: rgba(255, 255, 255, 0.16);
+    --text-0: #eef0f6;
+    --text-1: #aab0c2;
+    --text-2: #6d7488;
+    --accent: #6f92ff;
+    --accent-strong: #90aaff;
+    --accent-ink: #0a1030;
+    --good: #35d399;
+    --warn: #ffb454;
+    --bad: #ff6b6b;
+    --radius-lg: 20px;
+    --radius-md: 14px;
+    --radius-sm: 10px;
+    --shadow-glass: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    background: var(--bg-0);
+    color: var(--text-0);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    padding: 0 16px;
+    padding-block: 0;
+  }
+
+  .mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Ambient glow field behind the glass — glassmorphism reads as glass only when
+     there's real color and light moving behind it, not flat black. */
+  .glow-field {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .glow-field::before,
+  .glow-field::after,
+  .glow-field .g3 {
+    content: "";
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(90px);
+    opacity: 0.32;
+  }
+  .glow-field::before {
+    width: 620px; height: 620px;
+    background: var(--glow-a);
+    top: -220px; left: -160px;
+    animation: drift1 26s ease-in-out infinite alternate;
+  }
+  .glow-field::after {
+    width: 560px; height: 560px;
+    background: var(--glow-b);
+    bottom: -240px; right: -140px;
+    animation: drift2 30s ease-in-out infinite alternate;
+  }
+  .glow-field .g3 {
+    width: 420px; height: 420px;
+    background: var(--glow-c);
+    top: 40%; left: 60%;
+    opacity: 0.16;
+    animation: drift3 34s ease-in-out infinite alternate;
+  }
+  @keyframes drift1 { from { transform: translate(0,0); } to { transform: translate(60px, 40px); } }
+  @keyframes drift2 { from { transform: translate(0,0); } to { transform: translate(-50px, -30px); } }
+  @keyframes drift3 { from { transform: translate(0,0) scale(1); } to { transform: translate(-30px, 20px) scale(1.08); } }
+  @media (prefers-reduced-motion: reduce) {
+    .glow-field::before, .glow-field::after, .glow-field .g3 { animation: none; }
+  }
+
+  .app {
+    position: relative;
+    z-index: 1;
+    height: 100vh;
+    max-width: 780px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-block: 18px;
+  }
+
+  .glass {
+    background: var(--glass-fill);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    box-shadow: var(--shadow-glass);
+  }
+
+  /* ---------- Header ---------- */
+  header.glass {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand-mark {
+    width: 34px; height: 34px;
+    border-radius: 10px;
+    flex: 0 0 auto;
+    background: linear-gradient(145deg, var(--glow-a), var(--glow-b));
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700;
+    font-size: 14px;
+    color: white;
+    box-shadow: 0 4px 14px rgba(59, 91, 255, 0.35);
+  }
+  .brand-text { min-width: 0; }
+  .brand-title {
+    font-weight: 600;
+    font-size: 14.5px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--text-2);
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 320px;
+  }
+  .status-chip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    background: var(--glass-fill-strong);
+    border: 1px solid var(--glass-border);
+    font-size: 12px;
+    color: var(--text-1);
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .dot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--text-2);
+    box-shadow: 0 0 0 3px transparent;
+    transition: background 0.2s, box-shadow 0.2s;
+  }
+  .dot.ok { background: var(--good); box-shadow: 0 0 0 3px rgba(53,211,153,0.18); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 0 3px rgba(255,107,107,0.18); }
+  .dot.pending { background: var(--warn); box-shadow: 0 0 0 3px rgba(255,180,84,0.18); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+
+  /* ---------- Message area ---------- */
+  .thread-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 6px;
+    display: flex;
+  }
+  .thread {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--glass-border-strong) transparent;
+  }
+  .thread::-webkit-scrollbar { width: 8px; }
+  .thread::-webkit-scrollbar-thumb { background: var(--glass-border-strong); border-radius: 8px; }
+
+  .empty-state {
+    margin: auto;
+    text-align: center;
+    color: var(--text-2);
+    max-width: 380px;
+    padding: 20px;
+  }
+  .empty-state .emoji { font-size: 30px; margin-bottom: 10px; }
+  .empty-state h2 { font-size: 15px; color: var(--text-1); font-weight: 600; margin: 0 0 6px; }
+  .empty-state p { font-size: 12.5px; line-height: 1.6; margin: 0; }
+
+  .row { display: flex; gap: 10px; max-width: 100%; }
+  .row.user { justify-content: flex-end; }
+  .row.assistant { justify-content: flex-start; }
+
+  .avatar {
+    width: 26px; height: 26px;
+    border-radius: 8px;
+    flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px;
+    margin-top: 2px;
+  }
+  .avatar.assistant {
+    background: linear-gradient(145deg, var(--glow-a), var(--glow-b));
+    color: white;
+  }
+  .avatar.user {
+    background: var(--glass-fill-strong);
+    border: 1px solid var(--glass-border);
+    color: var(--text-1);
+  }
+
+  .bubble {
+    max-width: 78%;
+    padding: 11px 14px;
+    border-radius: var(--radius-md);
+    font-size: 13.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+  }
+  .row.assistant .bubble {
+    background: var(--glass-fill);
+    border: 1px solid var(--glass-border);
+    border-top-left-radius: 4px;
+    color: var(--text-0);
+  }
+  .row.user .bubble {
+    background: linear-gradient(150deg, rgba(111,146,255,0.28), rgba(122,77,255,0.22));
+    border: 1px solid rgba(144,170,255,0.30);
+    border-top-right-radius: 4px;
+    color: #f1f3ff;
+  }
+  .bubble .cursor {
+    display: inline-block;
+    width: 7px; height: 15px;
+    background: var(--accent-strong);
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    animation: blink 0.9s steps(1) infinite;
+    border-radius: 1px;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .meta-line {
+    font-size: 10.5px;
+    color: var(--text-2);
+    margin-top: 5px;
+    display: flex;
+    gap: 8px;
+  }
+  .row.user .meta-line { justify-content: flex-end; padding-right: 2px; }
+  .row.assistant .meta-line { padding-left: 2px; }
+
+  .error-note {
+    align-self: center;
+    font-size: 12px;
+    color: var(--bad);
+    background: rgba(255,107,107,0.08);
+    border: 1px solid rgba(255,107,107,0.25);
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    max-width: 90%;
+  }
+
+  /* ---------- Composer ---------- */
+  .composer.glass {
+    flex: 0 0 auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .composer-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+  textarea#input {
+    flex: 1;
+    resize: none;
+    min-height: 22px;
+    max-height: 140px;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text-0);
+    font: inherit;
+    font-size: 13.5px;
+    line-height: 1.5;
+    padding: 9px 6px 9px 10px;
+  }
+  textarea#input::placeholder { color: var(--text-2); }
+
+  button#send {
+    flex: 0 0 auto;
+    width: 38px; height: 38px;
+    border-radius: 11px;
+    border: 1px solid rgba(144,170,255,0.35);
+    background: linear-gradient(150deg, var(--glow-a), var(--glow-b));
+    color: white;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.12s ease, filter 0.12s ease;
+  }
+  button#send:hover { filter: brightness(1.12); }
+  button#send:active { transform: scale(0.94); }
+  button#send:disabled { opacity: 0.35; cursor: not-allowed; filter: none; }
+  button#send svg { width: 16px; height: 16px; }
+
+  .composer-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+    font-size: 10.5px;
+    color: var(--text-2);
+  }
+  .composer-footer .hint kbd {
+    font-family: inherit;
+    background: var(--glass-fill-strong);
+    border: 1px solid var(--glass-border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 10px;
+  }
+  .settings-toggle {
+    background: none; border: none; color: var(--text-2);
+    font-size: 10.5px; cursor: pointer; padding: 2px 4px;
+    font-family: inherit;
+  }
+  .settings-toggle:hover { color: var(--text-1); }
+
+  .settings-panel {
+    display: none;
+    gap: 8px;
+    padding: 10px 4px 2px;
+    border-top: 1px solid var(--glass-border);
+    margin-top: 2px;
+  }
+  .settings-panel.open { display: flex; }
+  .settings-panel input {
+    flex: 1;
+    background: var(--glass-fill-strong);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    color: var(--text-0);
+    font: inherit;
+    font-size: 12px;
+    padding: 7px 10px;
+  }
+  .settings-panel button {
+    background: var(--glass-fill-strong);
+    border: 1px solid var(--glass-border);
+    color: var(--text-1);
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    padding: 7px 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .settings-panel button:hover { color: var(--text-0); border-color: var(--glass-border-strong); }
+
+  @media (max-width: 480px) {
+    .brand-sub { max-width: 140px; }
+    .bubble { max-width: 88%; }
+  }
+</style>
+</head>
+<body>
+
+<div class="glow-field"><span class="g3"></span></div>
+
+<div class="app">
+  <header class="glass">
+    <div class="brand">
+      <div class="brand-mark">FT</div>
+      <div class="brand-text">
+        <div class="brand-title" id="modelName">Freetoken Chat</div>
+        <div class="brand-sub mono" id="modelSub">connecting&hellip;</div>
+      </div>
+    </div>
+    <div class="status-chip">
+      <span class="dot pending" id="statusDot"></span>
+      <span id="statusText">connecting</span>
+    </div>
+  </header>
+
+  <div class="thread-wrap glass">
+    <div class="thread" id="thread">
+      <div class="empty-state" id="emptyState">
+        <div class="emoji">💬</div>
+        <h2>Talk to your local model</h2>
+        <p>This page speaks directly to <code class="mono">ft serve</code>'s OpenAI-compatible API on your Intel XPU box. Nothing leaves this machine.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="composer glass">
+    <div class="composer-row">
+      <textarea id="input" rows="1" placeholder="Message the model…"></textarea>
+      <button id="send" title="Send">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline></svg>
+      </button>
+    </div>
+    <div class="composer-footer">
+      <span class="hint"><kbd>Enter</kbd> to send &nbsp;·&nbsp; <kbd>Shift+Enter</kbd> for a new line</span>
+      <button class="settings-toggle" id="settingsToggle">Server settings</button>
+    </div>
+    <div class="settings-panel" id="settingsPanel">
+      <input type="text" id="baseUrlInput" placeholder="http://127.0.0.1:8811" spellcheck="false">
+      <button id="reconnectBtn">Reconnect</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var DEFAULT_BASE_URL = "http://127.0.0.1:8811";
+  var state = {
+    baseUrl: DEFAULT_BASE_URL,
+    modelId: null,
+    messages: [],
+    busy: false,
+  };
+
+  try {
+    var saved = localStorage.getItem("freetoken_chat_base_url");
+    if (saved) state.baseUrl = saved;
+  } catch (e) { /* private window etc: fall back to default silently */ }
+
+  var els = {
+    thread: document.getElementById("thread"),
+    emptyState: document.getElementById("emptyState"),
+    input: document.getElementById("input"),
+    send: document.getElementById("send"),
+    statusDot: document.getElementById("statusDot"),
+    statusText: document.getElementById("statusText"),
+    modelName: document.getElementById("modelName"),
+    modelSub: document.getElementById("modelSub"),
+    settingsToggle: document.getElementById("settingsToggle"),
+    settingsPanel: document.getElementById("settingsPanel"),
+    baseUrlInput: document.getElementById("baseUrlInput"),
+    reconnectBtn: document.getElementById("reconnectBtn"),
+  };
+
+  els.baseUrlInput.value = state.baseUrl;
+
+  function setStatus(kind, text) {
+    els.statusDot.className = "dot " + kind;
+    els.statusText.textContent = text;
+  }
+
+  function autoGrow() {
+    els.input.style.height = "auto";
+    els.input.style.height = Math.min(els.input.scrollHeight, 140) + "px";
+  }
+
+  function scrollToBottom() {
+    els.thread.scrollTop = els.thread.scrollHeight;
+  }
+
+  function addRow(role, text) {
+    if (els.emptyState) { els.emptyState.remove(); els.emptyState = null; }
+    var row = document.createElement("div");
+    row.className = "row " + role;
+
+    var avatar = document.createElement("div");
+    avatar.className = "avatar " + role;
+    avatar.textContent = role === "assistant" ? "◆" : "you";
+    if (role === "user") avatar.style.fontSize = "9.5px";
+
+    var col = document.createElement("div");
+    col.style.display = "flex";
+    col.style.flexDirection = "column";
+    col.style.maxWidth = "78%";
+    col.style.alignItems = role === "user" ? "flex-end" : "flex-start";
+
+    var bubble = document.createElement("div");
+    bubble.className = "bubble";
+    bubble.style.maxWidth = "100%";
+    bubble.textContent = text || "";
+
+    var meta = document.createElement("div");
+    meta.className = "meta-line";
+    meta.textContent = role === "user" ? "you" : (state.modelId || "model");
+
+    col.appendChild(bubble);
+    col.appendChild(meta);
+
+    if (role === "user") {
+      row.appendChild(col);
+      row.appendChild(avatar);
+    } else {
+      row.appendChild(avatar);
+      row.appendChild(col);
+    }
+    els.thread.appendChild(row);
+    scrollToBottom();
+    return bubble;
+  }
+
+  function addError(text) {
+    if (els.emptyState) { els.emptyState.remove(); els.emptyState = null; }
+    var note = document.createElement("div");
+    note.className = "error-note";
+    note.textContent = text;
+    els.thread.appendChild(note);
+    scrollToBottom();
+  }
+
+  async function checkHealth() {
+    setStatus("pending", "connecting");
+    els.modelSub.textContent = "connecting…";
+    try {
+      var res = await fetch(state.baseUrl.replace(/\/$/, "") + "/v1/models", { method: "GET" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var data = await res.json();
+      var model = data && data.data && data.data[0];
+      if (model) {
+        state.modelId = model.id;
+        els.modelName.textContent = "Freetoken Chat";
+        els.modelSub.textContent = model.id + (model.context_length ? " · ctx " + model.context_length.toLocaleString() : "");
+      }
+      setStatus("ok", "online");
+    } catch (err) {
+      setStatus("bad", "offline");
+      els.modelSub.textContent = "cannot reach " + state.baseUrl;
+    }
+  }
+
+  async function sendMessage() {
+    var text = els.input.value.trim();
+    if (!text || state.busy) return;
+
+    state.messages.push({ role: "user", content: text });
+    addRow("user", text);
+    els.input.value = "";
+    autoGrow();
+
+    state.busy = true;
+    els.send.disabled = true;
+
+    var assistantBubble = addRow("assistant", "");
+    var cursor = document.createElement("span");
+    cursor.className = "cursor";
+    assistantBubble.appendChild(cursor);
+
+    var acc = "";
+
+    try {
+      var res = await fetch(state.baseUrl.replace(/\/$/, "") + "/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: state.modelId || undefined,
+          messages: state.messages,
+          stream: true,
+          max_tokens: 512,
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        throw new Error("HTTP " + res.status);
+      }
+
+      var reader = res.body.getReader();
+      var decoder = new TextDecoder();
+      var buffer = "";
+
+      while (true) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        var lines = buffer.split("\n");
+        buffer = lines.pop();
+
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].trim();
+          if (!line.startsWith("data:")) continue;
+          var payload = line.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            var evt = JSON.parse(payload);
+            var delta = evt.choices && evt.choices[0] && evt.choices[0].delta;
+            if (delta && delta.content) {
+              acc += delta.content;
+              assistantBubble.textContent = acc;
+              assistantBubble.appendChild(cursor);
+              scrollToBottom();
+            }
+          } catch (parseErr) { /* partial/keepalive line, ignore */ }
+        }
+      }
+
+      cursor.remove();
+      if (!acc) acc = "(empty response)";
+      assistantBubble.textContent = acc;
+      state.messages.push({ role: "assistant", content: acc });
+    } catch (err) {
+      cursor.remove();
+      assistantBubble.parentElement.parentElement.remove();
+      addError("Request failed: " + err.message + ". Is ft serve running at " + state.baseUrl + "?");
+      state.messages.pop();
+      setStatus("bad", "offline");
+    } finally {
+      state.busy = false;
+      els.send.disabled = false;
+      els.input.focus();
+    }
+  }
+
+  els.input.addEventListener("input", autoGrow);
+  els.input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  els.send.addEventListener("click", sendMessage);
+
+  els.settingsToggle.addEventListener("click", function () {
+    els.settingsPanel.classList.toggle("open");
+  });
+  els.reconnectBtn.addEventListener("click", function () {
+    var val = els.baseUrlInput.value.trim();
+    if (val) {
+      state.baseUrl = val.replace(/\/$/, "");
+      try { localStorage.setItem("freetoken_chat_base_url", state.baseUrl); } catch (e) {}
+    }
+    checkHealth();
+  });
+
+  checkHealth();
+  els.input.focus();
+})();
+</script>
+
+</body>
+</html>
