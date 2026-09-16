@@ -13,7 +13,14 @@ _MIN_BLOCK_KV = 32
 
 @functools.lru_cache(maxsize=None)
 def _optin_smem_bytes(device_index: int) -> int:
-    """Per-block opt-in shared-memory budget for a CUDA device (0 if unavailable)."""
+    """Per-block opt-in shared-memory budget for a CUDA device (0 if unavailable).
+
+    0 is also the correct answer on any non-CUDA device: torch.cuda.get_device_properties
+    only exists for CUDA, and _select_extend_tile already treats 0 as "unknown -> pick the
+    conservative small tiles", the same behavior a genuinely unavailable-CUDA-device call
+    needs here."""
+    if not torch.cuda.is_available():
+        return 0
     props = torch.cuda.get_device_properties(device_index)
     return int(getattr(props, "shared_memory_per_block_optin", 0))
 
@@ -367,7 +374,7 @@ def decode_paged_attention(
 ) -> torch.Tensor:
     """SGLang-style split-k grouped decode attention for one query per request."""
 
-    assert q.is_cuda and k_cache.is_cuda and v_cache.is_cuda
+    assert not (q.is_cpu or k_cache.is_cpu or v_cache.is_cpu), "needs an accelerator, not CPU tensors"
     assert q.dim() == 3 and k_cache.dim() == 3 and v_cache.dim() == 3
     batch, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
@@ -383,7 +390,7 @@ def decode_paged_attention(
     assert attn_lse.shape[1] >= num_q_heads
     assert attn_lse.shape[2] >= max_kv_splits
     if sinks is not None:
-        assert sinks.is_cuda
+        assert not sinks.is_cpu, "needs an accelerator, not a CPU tensor"
         assert sinks.dim() == 1
         assert sinks.numel() >= num_q_heads
         sinks = sinks.contiguous()
@@ -797,7 +804,7 @@ def extend_paged_attention(
 ) -> torch.Tensor:
     """Block-tiled causal prefill/extend attention over paged KV cache; block_ends holds per query token the end of the multimodal span it sits in (0 for none), whose later keys the row also attends."""
 
-    assert q.is_cuda and k_cache.is_cuda and v_cache.is_cuda
+    assert not (q.is_cpu or k_cache.is_cpu or v_cache.is_cpu), "needs an accelerator, not CPU tensors"
     assert q.dim() == 3 and k_cache.dim() == 3 and v_cache.dim() == 3
     num_q_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
@@ -807,13 +814,14 @@ def extend_paged_attention(
     assert k_cache.shape[-1] == head_dim and v_cache.shape[-1] == head_dim
     assert num_q_heads % num_kv_heads == 0
     if sinks is not None:
-        assert sinks.is_cuda
+        assert not sinks.is_cpu, "needs an accelerator, not a CPU tensor"
         assert sinks.dim() == 1
         assert sinks.numel() >= num_q_heads
         sinks = sinks.contiguous()
 
     if block_ends is not None:
-        assert block_ends.is_cuda and block_ends.dtype == torch.int32 and block_ends.numel() == num_q_tokens
+        assert not block_ends.is_cpu, "needs an accelerator, not a CPU tensor"
+        assert block_ends.dtype == torch.int32 and block_ends.numel() == num_q_tokens
     o = out if out is not None else torch.empty_like(q)
     sinks_arg = sinks if sinks is not None else q
     block_ends_arg = block_ends if block_ends is not None else qo_indptr
@@ -828,7 +836,7 @@ def extend_paged_attention(
     grid = (qo_indptr.numel() - 1, num_q_heads, triton.cdiv(max_q_len, block_m))
     if k_extend is not None or v_extend is not None:
         assert k_extend is not None and v_extend is not None
-        assert k_extend.is_cuda and v_extend.is_cuda
+        assert not (k_extend.is_cpu or v_extend.is_cpu), "needs an accelerator, not CPU tensors"
         assert k_extend.dim() == 3 and v_extend.dim() == 3
         assert k_extend.shape[0] == num_q_tokens and v_extend.shape[0] == num_q_tokens
         assert k_extend.shape[1] == num_kv_heads and v_extend.shape[1] == num_kv_heads
@@ -929,7 +937,7 @@ def paged_attention(
     ``indices`` describe each request's logical KV slots in order.
     """
 
-    assert q.is_cuda and k_cache.is_cuda and v_cache.is_cuda
+    assert not (q.is_cpu or k_cache.is_cpu or v_cache.is_cpu), "needs an accelerator, not CPU tensors"
     assert q.dim() == 3 and k_cache.dim() == 3 and v_cache.dim() == 3
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
@@ -937,7 +945,7 @@ def paged_attention(
     assert k_cache.shape[-1] == head_dim and v_cache.shape[-1] == head_dim
     assert num_q_heads % num_kv_heads == 0
     if sinks is not None:
-        assert sinks.is_cuda
+        assert not sinks.is_cpu, "needs an accelerator, not a CPU tensor"
         assert sinks.dim() == 1
         assert sinks.numel() >= num_q_heads
         sinks = sinks.contiguous()
