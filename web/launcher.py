@@ -44,6 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 LAUNCHER_PORT = 8900
 FT_SERVE_PORT = 8811
+VERIFIED_MODELS_PATH = REPO_ROOT / "docs" / "intel-port" / "verified_models.json"
 
 
 def _find_vcvars64() -> str | None:
@@ -183,13 +184,57 @@ _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 
 
+_SKIP_SUFFIXES = (".bin", ".gguf", ".msgpack", ".h5", ".onnx", ".ot")
+
+
+def _tqdm_class_for(job_id: str, bytes_before_this_file: int):
+    """A tqdm subclass hf_hub_download drives as a single file streams in, so
+    progress updates continuously within one large file (e.g. model.safetensors)
+    instead of only jumping at file boundaries -- a multi-GB weight file would
+    otherwise look hung for the entire time it downloads."""
+    from tqdm import tqdm as _tqdm
+
+    class _JobTqdm(_tqdm):
+        def update(self, n=1):
+            result = super().update(n)
+            with _jobs_lock:
+                job = _jobs.get(job_id)
+                if job is not None:
+                    job["downloaded_bytes"] = bytes_before_this_file + self.n
+            return result
+
+    return _JobTqdm
+
+
 def _run_download(job_id: str, model_id: str) -> None:
     try:
-        import huggingface_hub
+        from huggingface_hub import HfApi, hf_hub_download
 
+        api = HfApi()
+        info = api.model_info(model_id, files_metadata=True)
+        siblings = [
+            s for s in info.siblings
+            if s.rfilename and not s.rfilename.lower().endswith(_SKIP_SUFFIXES) and "onnx" not in s.rfilename.lower()
+        ]
+        total_bytes = sum((s.size or 0) for s in siblings)
         with _jobs_lock:
-            _jobs[job_id]["status"] = "downloading"
-        path = huggingface_hub.snapshot_download(model_id, ignore_patterns=["*.bin", "*.gguf", "*onnx*"])
+            _jobs[job_id].update(
+                status="downloading", total_bytes=total_bytes, downloaded_bytes=0,
+                total_files=len(siblings), done_files=0, current_file=None,
+            )
+
+        downloaded = 0
+        last_local_path = None
+        for s in siblings:
+            with _jobs_lock:
+                _jobs[job_id]["current_file"] = s.rfilename
+            last_local_path = hf_hub_download(model_id, s.rfilename, tqdm_class=_tqdm_class_for(job_id, downloaded))
+            downloaded += s.size or 0
+            with _jobs_lock:
+                _jobs[job_id]["downloaded_bytes"] = downloaded
+                _jobs[job_id]["done_files"] += 1
+
+        path = str(Path(last_local_path).parent) if last_local_path else None
         with _jobs_lock:
             _jobs[job_id]["status"] = "done"
             _jobs[job_id]["path"] = path
@@ -208,25 +253,121 @@ def start_download(model_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Verified-model feedback loop
+# ---------------------------------------------------------------------------
+# A model reaching "ft serve is ready" is real evidence it loads and runs on
+# whatever hardware detect_hardware() sees right now -- worth recording so the
+# next person (or the next run) doesn't have to guess "fit unverified" again.
+# Recorded to a plain JSON file under docs/intel-port/, committed and pushed
+# automatically (best-effort; never fatal to the app if git/network isn't
+# available) so the recommendation list gets more accurate over time across
+# whoever runs this on real hardware, not just this one machine's session.
+
+_verified_lock = threading.Lock()
+
+
+def _measure_weights_gb(model_path: str) -> float:
+    total = 0
+    for pattern in ("*.safetensors", "*.bin"):
+        for f in Path(model_path).glob(pattern):
+            total += f.stat().st_size
+    return round(total / (1 << 30), 2)
+
+
+def _classify_fit(weights_gb: float, free_vram_gb: float) -> str:
+    if weights_gb * 2.5 <= free_vram_gb:
+        return "comfortable"
+    if weights_gb * 1.3 <= free_vram_gb:
+        return "tight"
+    return "too_large"
+
+
+def load_verified_models() -> list[dict]:
+    try:
+        return json.loads(VERIFIED_MODELS_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True)
+
+
+def _commit_and_push_verified(model_id: str) -> str:
+    rel_path = str(VERIFIED_MODELS_PATH.relative_to(REPO_ROOT))
+    _git("add", rel_path)
+    diff = _git("diff", "--cached", "--quiet", rel_path)
+    if diff.returncode == 0:
+        return "no change to push (already recorded identically)"
+    commit = _git("commit", "-m", f"chore(verified-models): {model_id} confirmed working\n\nAuto-recorded by web/launcher.py after ft serve reported ready.")
+    if commit.returncode != 0:
+        return f"commit failed: {commit.stderr.strip()}"
+    push = _git("push")
+    if push.returncode != 0:
+        return f"committed locally, but push failed (offline? no remote access?): {push.stderr.strip()}"
+    return "committed and pushed to GitHub"
+
+
+def record_verified_model(model_id: str, model_path: str, hw: dict) -> str:
+    """Returns a one-line status message, meant to be appended to the launch log."""
+    try:
+        weights_gb = _measure_weights_gb(model_path)
+        free_vram_gb = hw.get("free_vram_gb", 0) if hw.get("available") else 0
+        entry = {
+            "id": model_id,
+            "weights_gb": weights_gb,
+            "fit": _classify_fit(weights_gb, free_vram_gb) if free_vram_gb else "unknown",
+            "gpu": hw.get("name"),
+            "backend": hw.get("backend"),
+            "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        with _verified_lock:
+            entries = [e for e in load_verified_models() if e.get("id") != model_id]
+            entries.append(entry)
+            entries.sort(key=lambda e: e["id"])
+            VERIFIED_MODELS_PATH.write_text(json.dumps(entries, indent=2) + "\n")
+        push_result = _commit_and_push_verified(model_id)
+        return f"Recorded {model_id} as verified ({entry['fit']}, {weights_gb} GB) -- {push_result}"
+    except Exception as exc:  # noqa: BLE001 -- this must never take down a working server
+        return f"Verified-models recording failed (non-fatal): {exc}"
+
+
+# ---------------------------------------------------------------------------
 # ft serve process management
 # ---------------------------------------------------------------------------
 _serve_lock = threading.Lock()
 _serve_state = {"status": "idle", "model_id": None, "port": FT_SERVE_PORT, "process": None, "log_tail": []}
 
 
-def _tail_reader(proc: subprocess.Popen) -> None:
+def _append_log(text: str) -> None:
+    with _serve_lock:
+        _serve_state["log_tail"].append(text)
+        _serve_state["log_tail"] = _serve_state["log_tail"][-200:]
+
+
+def _tail_reader(proc: subprocess.Popen, model_id: str, model_path: str, hw_before_load: dict) -> None:
+    already_recorded = False
     for line in proc.stdout:  # type: ignore[union-attr]
         text = line.decode("utf-8", errors="replace").rstrip()
-        with _serve_lock:
-            _serve_state["log_tail"].append(text)
-            _serve_state["log_tail"] = _serve_state["log_tail"][-200:]
-            if "API server is ready to serve" in text:
+        _append_log(text)
+        if "API server is ready to serve" in text:
+            with _serve_lock:
                 _serve_state["status"] = "ready"
-            if "Traceback" in text or "ERROR" in text:
+            if not already_recorded:
+                already_recorded = True
+                # hw_before_load, not a fresh detect_hardware() here: by the time the
+                # server reports ready, ft serve's own KV cache has already claimed
+                # nearly all free VRAM (it sizes greedily by default), so a snapshot
+                # taken now would make every model look "tight" regardless of its
+                # actual size relative to the real pre-load headroom.
+                _append_log(record_verified_model(model_id, model_path, hw_before_load))
+        if "Traceback" in text or "ERROR" in text:
+            with _serve_lock:
                 _serve_state["status"] = "error"
 
 
 def launch_ft_serve(model_id: str, model_path: str) -> None:
+    hw_before_load = detect_hardware()
     with _serve_lock:
         old = _serve_state.get("process")
         if old is not None and old.poll() is None:
@@ -253,7 +394,7 @@ def launch_ft_serve(model_id: str, model_path: str) -> None:
             stderr=subprocess.STDOUT,
         )
         _serve_state["process"] = proc
-    threading.Thread(target=_tail_reader, args=(proc,), daemon=True).start()
+    threading.Thread(target=_tail_reader, args=(proc, model_id, model_path, hw_before_load), daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +420,10 @@ def main() -> None:
     @app.get("/api/recommendations")
     def api_recommendations():
         return {"models": recommend(detect_hardware())}
+
+    @app.get("/api/verified")
+    def api_verified():
+        return {"models": load_verified_models()}
 
     @app.get("/api/search")
     def api_search(q: str):

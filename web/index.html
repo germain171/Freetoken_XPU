@@ -122,6 +122,7 @@
   .badge.comfortable { background: rgba(53,211,153,0.16); color: var(--good); border: 1px solid rgba(53,211,153,0.3); }
   .badge.tight { background: rgba(255,180,84,0.16); color: var(--warn); border: 1px solid rgba(255,180,84,0.3); }
   .badge.too_large { background: rgba(255,107,107,0.14); color: var(--bad); border: 1px solid rgba(255,107,107,0.28); }
+  .badge.verified { background: rgba(53,211,153,0.20); color: var(--good); border: 1px solid rgba(53,211,153,0.4); }
   .model-note { font-size: 11.5px; color: var(--text-2); margin-top: 4px; line-height: 1.4; }
   .model-size { font-size: 11px; color: var(--text-2); margin-top: 4px; }
 
@@ -156,6 +157,12 @@
   .progress-step.done .step-dot { background: var(--good); }
   .progress-step.error .step-dot { background: var(--bad); }
   @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.4; } }
+  .dl-progress { display: none; flex-direction: column; gap: 5px; padding-left: 18px; }
+  .dl-progress.visible { display: flex; }
+  .dl-progress-track { height: 6px; border-radius: 4px; background: var(--glass-fill-strong); border: 1px solid var(--glass-border); overflow: hidden; }
+  .dl-progress-fill { height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--glow-a), var(--accent-strong)); width: 0%; transition: width 0.3s ease; }
+  .dl-progress-label { font-size: 10.5px; color: var(--text-2); }
+
   .log-box {
     background: rgba(0,0,0,0.35);
     border: 1px solid var(--glass-border);
@@ -233,6 +240,10 @@
   <section class="glass progress-panel" id="progressPanel">
     <h2>Getting <span id="progressModelName"></span> ready</h2>
     <div class="progress-step" id="stepDownload"><span class="step-dot"></span><span>Downloading checkpoint from Hugging Face</span></div>
+    <div class="dl-progress" id="dlProgress">
+      <div class="dl-progress-track"><div class="dl-progress-fill" id="dlProgressFill"></div></div>
+      <div class="dl-progress-label mono" id="dlProgressLabel"></div>
+    </div>
     <div class="progress-step" id="stepLaunch"><span class="step-dot"></span><span>Starting <code>ft serve</code> on the Intel XPU</span></div>
     <div class="progress-step" id="stepReady"><span class="step-dot"></span><span>Warming up Triton kernels &amp; ready to chat</span></div>
     <div class="log-box mono" id="logBox"></div>
@@ -244,6 +255,7 @@
 (function () {
   "use strict";
   var API = ""; // same origin as this page (served by web/launcher.py)
+  var verifiedMap = {}; // model id -> verified-models.json entry, loaded before rendering any list
 
   var els = {
     hwName: document.getElementById("hwName"),
@@ -254,6 +266,9 @@
     progressPanel: document.getElementById("progressPanel"),
     progressModelName: document.getElementById("progressModelName"),
     stepDownload: document.getElementById("stepDownload"),
+    dlProgress: document.getElementById("dlProgress"),
+    dlProgressFill: document.getElementById("dlProgressFill"),
+    dlProgressLabel: document.getElementById("dlProgressLabel"),
     stepLaunch: document.getElementById("stepLaunch"),
     stepReady: document.getElementById("stepReady"),
     logBox: document.getElementById("logBox"),
@@ -300,6 +315,18 @@
     return "Too large";
   }
 
+  async function loadVerified() {
+    try {
+      var res = await fetch(API + "/api/verified");
+      var data = await res.json();
+      var map = {};
+      (data.models || []).forEach(function (e) { map[e.id] = e; });
+      verifiedMap = map;
+    } catch (err) {
+      verifiedMap = {}; // best-effort -- absence of the badge is fine, a crash isn't
+    }
+  }
+
   async function loadRecommendations() {
     try {
       var res = await fetch(API + "/api/recommendations");
@@ -317,6 +344,7 @@
   async function runSearch() {
     var q = els.searchInput.value.trim();
     if (!q) return;
+    await loadVerified(); // refresh in case a model was verified since page load
     els.searchResults.innerHTML = "";
     var note = document.createElement("div");
     note.className = "empty-note";
@@ -356,9 +384,15 @@
         rb.textContent = "Recommended";
         nameRow.appendChild(rb);
       }
+      var verified = verifiedMap[m.id];
       var fb = document.createElement("span");
-      fb.className = "badge " + m.fit;
-      fb.textContent = fitLabel(m.fit);
+      if (verified) {
+        fb.className = "badge verified";
+        fb.textContent = "Verified working";
+      } else {
+        fb.className = "badge " + m.fit;
+        fb.textContent = fitLabel(m.fit);
+      }
       nameRow.appendChild(fb);
       info.appendChild(nameRow);
 
@@ -371,7 +405,10 @@
 
       var size = document.createElement("div");
       size.className = "model-size mono";
-      if (m.weights_gb != null) {
+      if (verified) {
+        size.textContent = "~" + verified.weights_gb + " GB (measured) · confirmed on " +
+          (verified.gpu || "a tested GPU") + " · " + verified.verified_at.slice(0, 10);
+      } else if (m.weights_gb != null) {
         size.textContent = "~" + m.weights_gb + " GB (bf16)";
       } else if (isSearchResult) {
         size.textContent = m.id + (m.downloads != null ? " · " + m.downloads.toLocaleString() + " downloads" : "");
@@ -381,7 +418,7 @@
       var btn = document.createElement("button");
       btn.className = "btn";
       btn.textContent = "Download & Chat";
-      btn.disabled = m.fit === "too_large";
+      btn.disabled = !verified && m.fit === "too_large";
       btn.addEventListener("click", function () { startFlow(m); });
 
       card.appendChild(info);
@@ -411,6 +448,9 @@
     setStep(els.stepDownload, "active");
     setStep(els.stepLaunch, "");
     setStep(els.stepReady, "");
+    els.dlProgress.classList.add("visible");
+    els.dlProgressFill.style.width = "0%";
+    els.dlProgressLabel.textContent = "";
 
     try {
       var dl = await fetch(API + "/api/download", {
@@ -421,11 +461,22 @@
       var modelPath = null;
       log("Downloading " + model.id + " …");
       while (true) {
-        await sleep(1200);
+        await sleep(700);
         var status = await fetch(API + "/api/download/" + dl.job_id).then(function (r) { return r.json(); });
-        if (status.status === "done") { modelPath = status.path; break; }
         if (status.status === "error") throw new Error(status.error || "download failed");
+        if (status.total_bytes) {
+          var pct = Math.min(100, (status.downloaded_bytes / status.total_bytes) * 100);
+          els.dlProgressFill.style.width = pct.toFixed(1) + "%";
+          var gbDone = (status.downloaded_bytes / (1 << 30)).toFixed(2);
+          var gbTotal = (status.total_bytes / (1 << 30)).toFixed(2);
+          els.dlProgressLabel.textContent = gbDone + " / " + gbTotal + " GB" +
+            (status.current_file ? "  ·  " + status.current_file : "") +
+            "  (" + (status.done_files || 0) + "/" + status.total_files + " files)";
+        }
+        if (status.status === "done") { modelPath = status.path; break; }
       }
+      els.dlProgressFill.style.width = "100%";
+      els.dlProgress.classList.remove("visible");
       setStep(els.stepDownload, "done");
       log("Download complete: " + modelPath);
 
@@ -455,6 +506,7 @@
       window.location.href = "chat.html";
     } catch (err) {
       log("ERROR: " + err.message);
+      els.dlProgress.classList.remove("visible");
       var failing = els.stepReady.classList.contains("active") ? els.stepReady
         : (els.stepLaunch.classList.contains("active") ? els.stepLaunch : els.stepDownload);
       setStep(failing, "error");
@@ -463,6 +515,7 @@
 
   els.cancelBtn.addEventListener("click", function () {
     els.progressPanel.classList.remove("open");
+    els.dlProgress.classList.remove("visible");
     els.hwSection.style.display = "";
     els.modelSection.style.display = "";
     els.searchSection.style.display = "";
@@ -474,7 +527,7 @@
   });
 
   loadHardware();
-  loadRecommendations();
+  loadVerified().then(loadRecommendations);
 })();
 </script>
 
