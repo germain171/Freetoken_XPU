@@ -454,6 +454,7 @@
     <div class="settings-panel" id="settingsPanel">
       <input type="text" id="baseUrlInput" placeholder="http://127.0.0.1:8811" spellcheck="false">
       <button id="reconnectBtn">Reconnect</button>
+      <button id="unloadModelBtn" title="Stops the server and frees its VRAM">Unload model</button>
     </div>
   </div>
 </div>
@@ -489,6 +490,7 @@
     baseUrlInput: document.getElementById("baseUrlInput"),
     reconnectBtn: document.getElementById("reconnectBtn"),
     tpsIndicator: document.getElementById("tpsIndicator"),
+    unloadModelBtn: document.getElementById("unloadModelBtn"),
   };
 
   els.baseUrlInput.value = state.baseUrl;
@@ -696,6 +698,27 @@
       try { localStorage.setItem("freetoken_chat_base_url", state.baseUrl); } catch (e) {}
     }
     checkHealth();
+  });
+
+  function launcherBaseUrl() {
+    // The launcher (web/launcher.py) serves this page itself on :8900 in the normal
+    // flow; if chat.html is opened some other way (a plain static file server, or a
+    // direct file:// open), fall back to the launcher's default port on localhost.
+    return window.location.port === "8900" ? window.location.origin : "http://127.0.0.1:8900";
+  }
+
+  els.unloadModelBtn.addEventListener("click", async function () {
+    els.unloadModelBtn.disabled = true;
+    els.unloadModelBtn.textContent = "Unloading…";
+    try {
+      await fetch(launcherBaseUrl() + "/api/unload", { method: "POST" });
+      window.location.href = "index.html";
+    } catch (err) {
+      els.unloadModelBtn.disabled = false;
+      els.unloadModelBtn.textContent = "Unload model";
+      addError("Could not reach the launcher at " + launcherBaseUrl() +
+        " to unload. If you started ft serve manually (not via web/launcher.py), stop it yourself instead.");
+    }
   });
 
   checkHealth();

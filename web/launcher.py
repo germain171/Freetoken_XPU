@@ -182,16 +182,23 @@ def recommend(hw: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
+_cancel_events: dict[str, threading.Event] = {}
 
 
 _SKIP_SUFFIXES = (".bin", ".gguf", ".msgpack", ".h5", ".onnx", ".ot")
 
 
-def _tqdm_class_for(job_id: str, bytes_before_this_file: int):
+class _DownloadCancelled(Exception):
+    pass
+
+
+def _tqdm_class_for(job_id: str, bytes_before_this_file: int, cancel_event: threading.Event):
     """A tqdm subclass hf_hub_download drives as a single file streams in, so
     progress updates continuously within one large file (e.g. model.safetensors)
     instead of only jumping at file boundaries -- a multi-GB weight file would
-    otherwise look hung for the entire time it downloads."""
+    otherwise look hung for the entire time it downloads. Also the cancellation
+    check point: raising here mid-transfer is what makes "stop download" actually
+    interrupt the file currently in flight, not just skip files not yet started."""
     from tqdm import tqdm as _tqdm
 
     class _JobTqdm(_tqdm):
@@ -201,12 +208,15 @@ def _tqdm_class_for(job_id: str, bytes_before_this_file: int):
                 job = _jobs.get(job_id)
                 if job is not None:
                     job["downloaded_bytes"] = bytes_before_this_file + self.n
+            if cancel_event.is_set():
+                raise _DownloadCancelled()
             return result
 
     return _JobTqdm
 
 
 def _run_download(job_id: str, model_id: str) -> None:
+    cancel_event = _cancel_events[job_id]
     try:
         from huggingface_hub import HfApi, hf_hub_download
 
@@ -226,9 +236,13 @@ def _run_download(job_id: str, model_id: str) -> None:
         downloaded = 0
         last_local_path = None
         for s in siblings:
+            if cancel_event.is_set():
+                raise _DownloadCancelled()
             with _jobs_lock:
                 _jobs[job_id]["current_file"] = s.rfilename
-            last_local_path = hf_hub_download(model_id, s.rfilename, tqdm_class=_tqdm_class_for(job_id, downloaded))
+            last_local_path = hf_hub_download(
+                model_id, s.rfilename, tqdm_class=_tqdm_class_for(job_id, downloaded, cancel_event)
+            )
             downloaded += s.size or 0
             with _jobs_lock:
                 _jobs[job_id]["downloaded_bytes"] = downloaded
@@ -238,18 +252,32 @@ def _run_download(job_id: str, model_id: str) -> None:
         with _jobs_lock:
             _jobs[job_id]["status"] = "done"
             _jobs[job_id]["path"] = path
+    except _DownloadCancelled:
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "cancelled"
     except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed
         with _jobs_lock:
             _jobs[job_id]["status"] = "error"
             _jobs[job_id]["error"] = str(exc)
+    finally:
+        _cancel_events.pop(job_id, None)
 
 
 def start_download(model_id: str) -> str:
     job_id = uuid.uuid4().hex[:12]
     with _jobs_lock:
         _jobs[job_id] = {"status": "queued", "model_id": model_id}
+    _cancel_events[job_id] = threading.Event()
     threading.Thread(target=_run_download, args=(job_id, model_id), daemon=True).start()
     return job_id
+
+
+def cancel_download(job_id: str) -> bool:
+    event = _cancel_events.get(job_id)
+    if event is None:
+        return False
+    event.set()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -366,22 +394,66 @@ def _tail_reader(proc: subprocess.Popen, model_id: str, model_path: str, hw_befo
                 _serve_state["status"] = "error"
 
 
+def _kill_process_tree(pid: int) -> None:
+    """ft serve's frontend process spawns its own scheduler/tokenizer/detokenizer
+    workers via Python multiprocessing -- terminating just the top-level process
+    (proc.terminate()) leaves those children running as orphans, each still
+    holding the GPU context alive, so the VRAM they used never actually comes
+    back (confirmed directly: torch.xpu.mem_get_info() stayed near-zero free
+    after a plain terminate(), and jumped back to ~22 GB free only once the
+    orphaned workers were killed too). taskkill /T kills the whole tree."""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True, text=True,
+        )
+    else:
+        try:
+            import signal
+
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _stop_current_ft_serve_locked() -> None:
+    """Caller must hold _serve_lock. Kills the current ft serve process tree, if
+    any, and waits for the top-level process to actually exit (launch_ft_serve
+    starting a new process while the old one is still mid-teardown would make
+    the "free VRAM" it just saw untrustworthy for sizing the new one)."""
+    old = _serve_state.get("process")
+    if old is not None and old.poll() is None:
+        _kill_process_tree(old.pid)
+        try:
+            old.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def unload_ft_serve() -> bool:
+    """Stops the running ft serve (if any) and frees its VRAM, without starting a
+    replacement. Returns False if nothing was running."""
+    with _serve_lock:
+        was_running = _serve_state.get("process") is not None and _serve_state["status"] != "idle"
+        _stop_current_ft_serve_locked()
+        _serve_state["status"] = "idle"
+        _serve_state["model_id"] = None
+        _serve_state["process"] = None
+        _serve_state["log_tail"] = []
+    return was_running
+
+
 def launch_ft_serve(model_id: str, model_path: str) -> None:
     hw_before_load = detect_hardware()
     with _serve_lock:
-        old = _serve_state.get("process")
-        if old is not None and old.poll() is None:
-            old.terminate()
-            try:
-                old.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                old.kill()
+        _stop_current_ft_serve_locked()
         _serve_state["status"] = "loading"
         _serve_state["model_id"] = model_id
         _serve_state["log_tail"] = []
 
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT / "python")
+        popen_kwargs = {} if sys.platform == "win32" else {"start_new_session": True}
         proc = subprocess.Popen(
             [sys.executable, "-m", "freetoken.cli", "serve",
              "--model-path", model_path,
@@ -392,6 +464,7 @@ def launch_ft_serve(model_id: str, model_path: str) -> None:
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            **popen_kwargs,
         )
         _serve_state["process"] = proc
     threading.Thread(target=_tail_reader, args=(proc, model_id, model_path, hw_before_load), daemon=True).start()
@@ -445,6 +518,12 @@ def main() -> None:
             return JSONResponse({"error": "unknown job_id"}, status_code=404)
         return job
 
+    @app.post("/api/download/{job_id}/cancel")
+    def api_download_cancel(job_id: str):
+        if not cancel_download(job_id):
+            return JSONResponse({"error": "job not found or already finished"}, status_code=404)
+        return {"status": "cancelling"}
+
     @app.post("/api/launch")
     def api_launch(req: LaunchRequest):
         launch_ft_serve(req.model_id, req.model_path)
@@ -459,6 +538,11 @@ def main() -> None:
                 "port": _serve_state["port"],
                 "log_tail": _serve_state["log_tail"][-20:],
             }
+
+    @app.post("/api/unload")
+    def api_unload():
+        was_running = unload_ft_serve()
+        return {"status": "idle", "was_running": was_running}
 
     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="static")
 
