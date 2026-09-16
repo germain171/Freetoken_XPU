@@ -163,13 +163,54 @@ discovering mid-port:
   spin-barrier can deadlock instead of just running slow or erroring
   cleanly -- a correctness/hang risk, not merely a portability gap.
 
-Recommend treating this one like `activation.py`: don't force it next.
-Worth its own focused investigation into whether Triton's Intel backend
-supports genuine cooperative grid launches at all before writing any
-kernel code, since that answer determines whether this file is portable-
-with-effort or needs a real fallback design (e.g. drop the fused
-multi-CTA-per-row scheme for a one-CTA-per-row version on non-CUDA, at a
-real cost to throughput on wide vocabularies).
+**Update: investigated properly, and it's in much better shape than the
+initial read suggested.** Tested the actual hazard first, in a subprocess
+with a hard 20s timeout so a wrong guess would time out rather than hang
+this session: a minimal kernel using `launch_cooperative_grid=True` with
+the exact `_row_barrier` atomic-spin-wait pattern across 4 CTAs.
+**Completed cleanly, correct result, no deadlock** -- the kwarg is
+accepted (unlike `launch_pdl`) and genuine cross-CTA co-residency holds.
+This was the one risk in this file that could have meant "not portable at
+all, needs a redesign"; it doesn't.
+
+The other three flagged concerns all turned out fixable or non-issues,
+checked one at a time before writing any kernel-adjacent code:
+
+- `_num_sm()` called `torch.cuda.get_device_properties().multi_processor_count`
+  unconditionally. Intel's own architecture docs are explicit: "for
+  subslice read SM, and for EU read CUDA core" -- `gpu_subslice_count`
+  (20 on this card) is the right analog, not `max_compute_units` (160,
+  which is EU/CUDA-core count, a finer granularity). This value only
+  drives grid-sizing heuristics, not correctness, so getting it slightly
+  wrong would cost performance, not wrong answers -- lower stakes than it
+  looked.
+- `torch.cuda.is_current_stream_capturing()` in `_gen_u`: `torch.xpu`
+  mirrors this exact API under the same name. Not a portability gap at
+  all -- just needed dispatching to the tensor's own `device.type`
+  instead of hardcoding `torch.cuda`.
+- The `.cg` cache-modifier hint on `tl.load`: accepted without error,
+  correct results. Doesn't matter whether Intel's backend honors it or
+  silently ignores it.
+
+Fixed all three (`kernel/triton/sampling.py`), then verified `softmax()`
+end to end on real hardware -- plain single-row-per-CTA case, the
+multi-CTA online-softmax merge path (forced via wide vocabularies, since
+`_MIN_CHUNK` only splits above 4096 columns), per-row temperature tensors,
+and the empty-batch edge case. All passed. Tests:
+`tests/kernels/test_sampling_xpu.py`.
+
+**Not yet covered — real remaining scope, not an oversight**: the fused
+top-k/top-p kernels (`_topk_fused`, `_topp_fused`, `_bits_round`,
+`_pmass_round`, `_keep_tail`) are untested. These are exactly the
+functions that actually exercise the cooperative launch this section
+spent most of its effort de-risking, so don't assume the cooperative-
+launch result generalizes to them without testing. They also use
+`tl.histogram()` extensively feeding into atomic operations
+(`_bits_round`'s `tl.atomic_add(hist_ptr + jj, acc)`, `_pmass_round`'s
+scatter-add into `priv_ptr`) -- worth specifically re-checking each one
+against the `moe_align.py` histogram-derived-mask bug pattern before
+trusting them, not assuming this file is now generally safe just because
+`softmax()` and the cooperative-launch primitive both checked out.
 
 ### `moe_align_block_size.py` — blocked, and this one's more serious than it looked
 
