@@ -1,30 +1,35 @@
 """kernel/triton/moe_align.py on Intel XPU (Milestone 2 of the Intel-port effort).
 
-Looked like the cleanest candidate yet on inspection -- no PDL, no raw PTX,
-no CUDA-only imports, no is_cuda assert anywhere, and the one
-tl.debug_barrier() in _moe_align_small is intra-CTA only (grid size is
-literally (1,)) -- but all three of these fail on real hardware with
-silently wrong output, not a clean error. See docs/intel-port/README.md
-for the full investigation (three isolation probes ruled out tl.histogram,
-masked vector atomic_add, and multi-CTA atomic accumulation individually --
-none of them alone reproduce it). xfail(strict=True) so this stays a
-tracked, visible signal rather than a plain failure, and so it loudly
-flags if the underlying bug ever gets fixed without this file being
-updated to match."""
+The large-path pipeline (_fill_and_count -> _cumsum_experts -> _fill_expert_ids
+-> _scatter) is now fixed: _fill_and_count's `mask=(le < effective_E) & (h > 0)`
+on its atomic_add used the histogram's own output to build the mask, which
+silently zeroed the whole atomic_add on Intel's backend -- confirmed with a
+minimal repro (a bare `tl.atomic_add(ptr, h, mask=h > 0)` after `h =
+tl.histogram(...)` returns all zeros, while an unmasked add of the same h,
+or a store of it, both work). Fixed via a SKIP_ZERO_BINS constexpr that
+only applies that mask on CUDA (kernel/backend.py::default_device_type()).
+See docs/intel-port/README.md for the full bisection and the closest known
+upstream issue (triton-lang/triton#7402, a related-but-distinct masked-atomic
+correctness bug, fixed in Triton 3.5.0 for the shared codegen path -- we're
+on 3.8.0 and still hit this, pointing at Intel's separate backend not
+inheriting that fix, or a sibling bug in the same area).
+
+_moe_align_small (the small/single-CTA path) is a SEPARATE, still-open bug:
+wrong per-block expert_ids assignment. Ruled out, individually, in isolation:
+the histogram, the mask-derived-atomic_add bug above, the histogram->cumsum
+chain that feeds nblk/excl_blk, and the dynamic tl.range(0, tl.max(nblk, 0))
+loop itself -- all four check out correct on their own. Whatever's wrong
+only shows up in the full kernel. xfail(strict=True) just on this one test
+so it stays a tracked, visible signal, and loudly flags if it's ever fixed
+without this file being updated to match."""
 
 import pytest
 import torch
 
-pytestmark = [
-    pytest.mark.skipif(
-        not (hasattr(torch, "xpu") and torch.xpu.is_available()),
-        reason="needs Intel XPU",
-    ),
-    pytest.mark.xfail(
-        reason="_fill_and_count produces an empty histogram on XPU; see docs/intel-port/README.md",
-        strict=True,
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="needs Intel XPU",
+)
 
 
 def _reference_moe_align(topk_ids: torch.Tensor, block_size: int, num_experts: int):
@@ -77,6 +82,10 @@ def _check_against_reference(topk_ids, block_size, num_experts, sorted_token_ids
         assert all(t == numel for t in region if t not in expected_set)
 
 
+@pytest.mark.xfail(
+    reason="_moe_align_small assigns the wrong per-block expert_ids on XPU; see docs/intel-port/README.md",
+    strict=True,
+)
 def test_moe_align_small_path_matches_reference_on_xpu() -> None:
     """numel <= 1024 -> the single fused-CTA kernel."""
     from freetoken.kernel.triton.moe_align import moe_align_block_size
