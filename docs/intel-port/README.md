@@ -305,17 +305,38 @@ in the same area. Worth filing upstream against
 [intel/intel-xpu-backend-for-triton](https://github.com/intel/intel-xpu-backend-for-triton)
 with `probe_4_histogram_result_as_atomic_mask.py` as the repro.
 
-**`_moe_align_small` (the small/single-CTA path) is still broken, separately.**
-Wrong per-block `expert_ids` assignment. Ruled out individually: the
-histogram itself, the mask-derived-atomic_add bug above (this path doesn't
-even use atomic_add for the count/cumsum section), the full
-histogram-through-cumsum chain that produces `nblk`/`excl_blk`, and the
-dynamic `tl.range(0, tl.max(nblk, 0))` loop that writes `expert_ids` --
-all four check out correct in isolation (probes 4, and two more not
-separately saved: histogram->cumsum chain, and the dynamic-range loop
-alone). Whatever's wrong only shows up when the full kernel runs together.
-Left as `xfail(strict=True)` on just this one test now (the other two in
-`test_moe_align_xpu.py` pass).
+**`_moe_align_small` (the small/single-CTA path) was also broken, separately
+-- now fixed.** Wrong per-block `expert_ids` assignment: the buffer came back
+reading as all zeros except the first two slots, which turned out to be
+uninitialized `torch.empty` memory that happened to already be zero, not
+evidence of any successful write -- confirmed by re-running with the output
+buffer pre-filled with `-1` instead of using `torch.empty`, which showed nothing
+gets written at all except by pure chance.
+
+Bisected with fresh isolation probes (`probe_5`/`probe_6` in
+`moe_align_investigation/`) after the original four (histogram itself, the
+mask-derived-atomic_add bug above, the histogram->cumsum chain, and the
+dynamic `tl.range(0, tl.max(nblk, 0))` loop alone) all checked out correct
+in isolation. The precise finding: `cnt`/`nblk`/`excl_blk`/even
+`tl.max(nblk, 0)` all read back exactly correct when stored and inspected
+directly (`probe_5`) -- but using register-resident `nblk` (a value that
+traces back through `tl.histogram()`) as *both* a dynamic `tl.range` trip
+count and a per-lane store mask in the same loop silently drops nearly
+every store. Bisecting further (`probe_6`) isolated it to `nblk`
+specifically, not `excl_blk` (round-tripping `excl_blk` alone through
+scratch memory changes nothing; round-tripping `nblk` alone fully fixes
+it). Fix: store `nblk` to a small scratch buffer, `tl.debug_barrier()`,
+reload it, and use the *reloaded* value for the loop bound and mask --
+gated by `ROUNDTRIP_NBLK: tl.constexpr` (`default_device_type() != "cuda"`),
+so CUDA's path is byte-for-byte unchanged. A third distinct flavor of the
+same underlying family as the large-path bug above: a value that traces
+back through `tl.histogram()` behaving correctly on its own but incorrectly
+once fed into certain later per-lane control-flow/masking, on Intel's
+backend specifically. Verified on real hardware against the original
+uniform-load shape and a new skewed-load shape (some experts empty, unlike
+the original repro where every expert had `nblk=2`). Tests:
+`tests/kernels/test_moe_align_xpu.py` (all four tests pass now, no more
+`xfail`).
 
 **Why this matters more than `sampling.py`'s or `activation.py`'s
 blockers**: those are both "haven't tried yet, expect it to be hard"
@@ -490,11 +511,11 @@ answers now: eight fully ported/confirmed working (`norm.py`, `rope.py`,
 `fused_moe.py`, `activation.py` -- the one file needing a genuine numerics
 rewrite, not just a guard/kwarg fix -- and `sampling.py`, whose cooperative
 multi-CTA fused kernels were the last real unknown in the whole list) and
-one file with its main path genuinely fixed after finding a real
-Triton/Intel bug (`moe_align.py`'s large path -- `_moe_align_small` remains
-open, tracked). The precise remaining scope, with nothing vague about it:
-`moe_align.py`'s `_moe_align_small`, and two narrower `attention.py` gaps
-(`k_extend`/`v_extend` split kernel, `block_ends`).
+one file with both its paths now genuinely fixed after finding two real,
+distinct Triton/Intel bugs (`moe_align.py` -- see the two write-ups above
+for the large-path masked-atomic bug and the small-path `nblk`-round-trip
+bug). The only scope left from the original nine files: two narrower
+`attention.py` gaps (`k_extend`/`v_extend` split kernel, `block_ends`).
 
 ## Milestone 3 — DONE: first real end-to-end generation on Intel XPU
 
