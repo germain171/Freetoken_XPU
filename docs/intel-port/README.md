@@ -251,10 +251,27 @@ exact construction, not a general hazard to assume into every other file
 that happens to loop a runtime number of times. Tests:
 `tests/kernels/test_paged_attention_xpu.py`.
 
-**Not yet verified**: `decode_paged_attention` (split-K decode, stage1/stage2
-online-softmax merge across two separate kernels) and `extend_paged_attention`
-(the shared-memory-tile-aware prefill/extend path `_select_extend_tile`
-actually feeds into). Both got the same `is_cuda` -> `is_cpu` guard fix
-applied, but per the `moe_align.py` lesson, an untested "should be fine"
-here means exactly that -- unverified, not confirmed. Test those two
-before relying on either.
+**Update: both now verified too.**
+
+`decode_paged_attention` (split-K decode) — tested single-split, multi-split
+(the whole point of this kernel: exercises the stage1/stage2 online-softmax
+merge, not a pass-through), sliding window, and sinks. All four matched
+the reference, including `tl.dot` (DPAS on Intel, per
+intel-xpu-backend-for-triton's own docs) for the QK^T/PV matmuls. Tests:
+`tests/kernels/test_decode_paged_attention_xpu.py`.
+
+`extend_paged_attention` (block-tiled prefill/extend) — tested nonzero-prefix
+continuation (the realistic case: `q_abs_pos = prefix_len + local_offset`),
+cold-start prefill (`prefix_len == 0`), sliding window, and sinks. All four
+matched the reference. This path is also what actually exercises
+`_select_extend_tile`/`_optin_smem_bytes` (the shared-memory-budget fix
+above) for real. Tests: `tests/kernels/test_extend_paged_attention_xpu.py`.
+
+**Still not covered, and worth being honest about rather than assuming
+fine by extension**: the `k_extend`/`v_extend` split-kernel variant of
+`extend_paged_attention` (`_extend_attention_split_kernel`, used when new
+K/V haven't been written into the paged cache yet) and the `block_ends`
+multimodal-span-attention feature on either kernel. Both got the same
+`is_cuda` -> `is_cpu` guard fix, both are unverified. `attention.py`'s
+primary paths are now genuinely done; these two narrower features are the
+honest remaining gap, not a "should be fine."
