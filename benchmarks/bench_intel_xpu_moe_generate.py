@@ -26,17 +26,6 @@ bf16, llama.cpp's are real Q4_K_M) -- this script's throughput number exists
 to characterize where FreeToken's fused-MoE path sits at a proportionate
 scale, not to claim parity or superiority against llama.cpp's number.
 
-CAUTION (see docs/intel-port/README.md's TODO list): a full LLM(...) boot of a
-config like this one drove system RAM to its physical limit three times in one
-session on the reference machine, including at a trivially small shape (2
-layers, 8 experts, hidden_size=256 -- a ~155 MB model). Every individual step
-of the boot sequence (meta-device construction, dummy-weight generation,
-load_state_dict) was verified safe and correct in isolation for that same
-small config; the instability only appeared during a full end-to-end boot,
-and specifically when launched shortly after a previous run had been
-force-killed. Give the GPU driver time to settle between runs -- don't
-relaunch this script immediately after killing a previous invocation.
-
 Run: PYTHONPATH=python python benchmarks/bench_intel_xpu_moe_generate.py
 """
 
@@ -110,18 +99,30 @@ def _write_config(model_dir: Path, shape: MoeShape) -> None:
     (model_dir / "config.json").write_text(json.dumps(config, indent=2))
 
 
+_TOKENIZER_FILENAMES = (
+    "tokenizer.json", "tokenizer.model", "tokenizer_config.json",
+    "vocab.json", "merges.txt", "special_tokens_map.json", "generation_config.json",
+)
+
+
 def _build_model_dir(shape: MoeShape, out_dir: Path) -> Path:
     import huggingface_hub
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    _write_config(out_dir, shape)
     snapshot = Path(huggingface_hub.snapshot_download(
         "Qwen/Qwen3-Coder-30B-A3B-Instruct",
         allow_patterns=["tokenizer*", "vocab.json", "merges.txt", "generation_config.json"],
     ))
-    for f in snapshot.iterdir():
+    # Copy only the exact tokenizer filenames -- snapshot_download's allow_patterns only
+    # controls what it FETCHES, not what's already sitting in that shared HF cache
+    # directory from an unrelated earlier download (e.g. a manual config.json fetch for
+    # inspection). Blindly iterating the snapshot dir and copying every file it contains
+    # copies that too, silently overwriting the synthetic config written below.
+    for name in _TOKENIZER_FILENAMES:
+        f = snapshot / name
         if f.is_file():
-            (out_dir / f.name).write_bytes(f.read_bytes())
+            (out_dir / name).write_bytes(f.read_bytes())
+    _write_config(out_dir, shape)  # after the tokenizer copy, so nothing can overwrite it
     return out_dir
 
 
