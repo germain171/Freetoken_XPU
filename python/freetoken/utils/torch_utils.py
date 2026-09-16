@@ -21,9 +21,18 @@ def torch_dtype(dtype: torch.dtype):
 
 
 def nvtx_annotate(name: str, layer_id_field: str | None = None):
-    import torch.cuda.nvtx as nvtx
+    import torch
 
     def decorator(fn):
+        # NVTX is an Nsight/CUDA-only profiling marker with no XPU equivalent; skip the
+        # wrapper entirely off CUDA rather than trying (and failing) to emit markers,
+        # so non-CUDA backends pay no per-call overhead for a profiling feature they
+        # can't use anyway.
+        if not torch.cuda.is_available():
+            return fn
+
+        import torch.cuda.nvtx as nvtx
+
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
             display_name = name
