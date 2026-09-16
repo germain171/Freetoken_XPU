@@ -9,6 +9,7 @@ from freetoken.attention.linear import build_fla_metadata
 from freetoken.core import Batch, Req
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
+from freetoken.kernel.backend import device_module
 from freetoken.message import (
     AbortBackendMsg,
     BaseBackendMsg,
@@ -69,9 +70,10 @@ class Scheduler(SchedulerIOMixin):
 
         # use another stream to overlap metadata processing with computation
         self.device = self.engine.device
-        self.stream = torch.cuda.Stream(device=self.device)
-        self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)
-        torch.cuda.set_stream(self.stream)
+        dev_mod = device_module(self.device)
+        self.stream = dev_mod.Stream(device=self.device)
+        self.engine_stream_ctx = dev_mod.stream(self.engine.stream)
+        dev_mod.set_stream(self.stream)
         # sent on the readiness ack for /v1/stats gpus; a list so TP can add one entry per rank
         self.gpus = [gpu_identity(self.device.index)] if self.device.type == "cuda" else []
 
@@ -173,7 +175,7 @@ class Scheduler(SchedulerIOMixin):
         """
         assert not self.prefill_manager.runnable, "rebuild requires no pending prefill"
         assert not self.decode_manager.runnable, "rebuild requires no running decode"
-        torch.cuda.synchronize(self.device)
+        device_module(self.device).synchronize(self.device)
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
         self.engine.rebuild_runtime_cache(
@@ -299,13 +301,13 @@ class Scheduler(SchedulerIOMixin):
                 while True:
                     self.normal_loop()
         else:
-            assert torch.cuda.current_stream() == self.stream
+            assert device_module(self.device).current_stream() == self.stream
             data = None
             while True:
                 data = self.overlap_loop(data)
 
     def shutdown(self) -> None:
-        torch.cuda.synchronize(self.device)
+        device_module(self.device).synchronize(self.device)
         self.sync_all_ranks()
         self.engine.shutdown()
 

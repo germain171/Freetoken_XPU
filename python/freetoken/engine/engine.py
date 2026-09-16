@@ -11,6 +11,7 @@ from freetoken.attention import AttnType, attention_backend_info, create_attenti
 from freetoken.core import Batch, Context, Req, set_global_ctx
 from freetoken.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from freetoken.gpu_select import gpu_identity
+from freetoken.kernel.backend import device_module
 from freetoken.layers import set_rope_device
 from freetoken.layers.quantization import LayerKind, QuantBackend, finalize_quant, set_quant_backend
 from freetoken.moe.offload_cache import iter_offload_moe_layers
@@ -309,8 +310,9 @@ class Engine:
         self.device = bind_assigned_gpu(config.tp_info.rank)
         _adjust_config(config)
         torch.manual_seed(42)
-        self.stream = torch.cuda.Stream()
-        torch.cuda.set_stream(self.stream)
+        dev_mod = device_module(self.device)
+        self.stream = dev_mod.Stream()
+        dev_mod.set_stream(self.stream)
         self.dtype = config.dtype
         self.config = config  # retained for runtime cache rebuild (rebuild_runtime_cache)
         # KV pool family fixed at construction from the model config: its classmethods own the
@@ -526,7 +528,7 @@ class Engine:
         for item in self.mm_processor.dummy_items(self.dtype, self.device):
             if item.modality in self.config.served_modalities:
                 self.model.encode(item)
-        torch.cuda.synchronize(self.device)
+        device_module(self.device).synchronize(self.device)
 
     @torch.inference_mode()
     def _run_mm_encoder(self, batch: Batch) -> None:
@@ -777,9 +779,10 @@ class Engine:
 
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
-        torch.cuda.synchronize(self.device)
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(self.device)
+        dev_mod = device_module(self.device)
+        dev_mod.synchronize(self.device)
+        dev_mod.empty_cache()
+        dev_mod.reset_peak_memory_stats(self.device)
         free_memory = get_free_memory(self.device)
         free_mem_tensor = torch.tensor([free_memory, -free_memory], device="cpu", dtype=torch.int64)
         torch.distributed.all_reduce(
@@ -925,7 +928,7 @@ class Engine:
             ),
         )
 
-        torch.cuda.synchronize(self.device)
+        device_module(self.device).synchronize(self.device)
         # Preserve the CUDA-graph batch-size set resolved at startup. The auto heuristic keys
         # off free memory, which is far smaller now that the caches are resident (post-cache
         # free << startup pre-load free), so re-deriving it here would silently drop large
@@ -985,7 +988,7 @@ class Engine:
         )
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
-        assert torch.cuda.current_stream() == self.stream
+        assert device_module(self.device).current_stream() == self.stream
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
@@ -1002,7 +1005,7 @@ class Engine:
         batch_logits = logits[: batch.size]
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
+        copy_done_event = device_module(self.device).Event()
         copy_done_event.record(self.stream)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
@@ -1027,8 +1030,9 @@ class Engine:
 
         dummy_row = self.page_table[self.dummy_req.table_idx]
         dummy_slot = int(dummy_row[0].item())
-        started = torch.cuda.Event(enable_timing=True)
-        ended = torch.cuda.Event(enable_timing=True)
+        dev_mod = device_module(self.device)
+        started = dev_mod.Event(enable_timing=True)
+        ended = dev_mod.Event(enable_timing=True)
         started.record(self.stream)
         try:
             for length in warmup_lens:
@@ -1061,7 +1065,7 @@ class Engine:
             if self.moe_offload_cache is not None:
                 self.moe_offload_cache.reset()
         ended.record(self.stream)
-        torch.cuda.synchronize(self.device)
+        dev_mod.synchronize(self.device)
         logger.info_rank0(
             f"Prefill warmup complete for lengths {warmup_lens} "
             f"in {started.elapsed_time(ended) / 1000.0:.3f} s"

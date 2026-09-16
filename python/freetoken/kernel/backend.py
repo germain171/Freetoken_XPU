@@ -62,6 +62,16 @@ def default_device_type() -> str | None:
     return None
 
 
+def device_module(device: "torch.device | str"):
+    """The torch.<device_type> namespace (torch.cuda, torch.xpu, ...) for stream/event/
+    memory calls that have no device-generic entry point (unlike e.g. torch.empty(device=...)).
+    Confirmed API-compatible for torch.xpu: Stream, Event (incl. enable_timing/elapsed_time),
+    stream(), set_stream(), current_stream(), synchronize(), mem_get_info(), empty_cache(),
+    reset_peak_memory_stats() all mirror torch.cuda's signatures on torch==2.14.0+xpu."""
+    device_type = device.type if isinstance(device, torch.device) else torch.device(device).type
+    return getattr(torch, device_type)
+
+
 def pdl_launch_kwargs(enabled: bool) -> dict:
     """Extra kwargs for a Triton kernel[grid](...) call that enables PDL at the
     launch level (as opposed to a kernel-body tl.constexpr of the same name,
