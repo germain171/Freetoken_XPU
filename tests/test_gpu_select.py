@@ -61,6 +61,21 @@ def test_default_path_raises_with_no_accelerator(monkeypatch: pytest.MonkeyPatch
         gpu_select.bind_assigned_gpu(default=0)
 
 
+def test_xpu_bounds_error_does_not_mention_cuda_visible_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA_VISIBLE_DEVICES means nothing on the XPU path -- citing it in the
+    error there would send someone chasing the wrong env var."""
+    from freetoken.kernel import backend
+
+    monkeypatch.setattr(backend, "default_device_type", lambda: "xpu")
+    fake_xpu = types.SimpleNamespace(device_count=lambda: 1, set_device=lambda device: None)
+    monkeypatch.setattr(torch, "xpu", fake_xpu, raising=False)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        gpu_select.bind_assigned_gpu(default=5)  # only 1 device visible, ordinal 5 is out of range
+
+    assert "CUDA_VISIBLE_DEVICES" not in str(exc_info.value)
+
+
 def test_published_uuid_path_is_still_cuda_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: a published physical UUID must resolve through CUDA/NVML
     exactly as before, ignoring default_device_type entirely."""

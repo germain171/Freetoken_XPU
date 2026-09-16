@@ -267,9 +267,15 @@ def bind_assigned_gpu(default: int = 0):
 
     backend = getattr(torch, device_type)
     if not 0 <= _assigned_visible < backend.device_count():
+        # CUDA_VISIBLE_DEVICES only means something on the CUDA path -- naming it
+        # unconditionally here would be misleading on an XPU-only machine, which
+        # has no equivalent env var this codebase verifies.
+        visibility_hint = (
+            f" (CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r})" if device_type == "cuda" else ""
+        )
         raise RuntimeError(
-            f"cannot use {device_type} device {_assigned_visible}: only {backend.device_count()} device(s) visible "
-            f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r})"
+            f"cannot use {device_type} device {_assigned_visible}: only {backend.device_count()} device(s) visible"
+            f"{visibility_hint}"
         )
     device = torch.device(device_type, _assigned_visible)
     backend.set_device(device)
