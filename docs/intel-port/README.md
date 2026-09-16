@@ -812,3 +812,44 @@ don't fit resident on one Arc B60.
   types across model architectures" -- unchecked). If/when that lands, it would let this
   port run the *exact* same Qwen3-Coder-30B-A3B-Instruct Q4_K_M weights llama.cpp used
   above, making a genuine apples-to-apples throughput comparison possible.
+
+## Milestone 4 — DONE: first real served chat completion on Intel XPU (Windows)
+
+Everything up to here ran through the offline `freetoken.llm.LLM` API directly --
+never `ft serve`, the actual OpenAI-compatible HTTP server the desktop app and
+any real client use. Booting `ft serve` on Windows surfaced two more real,
+previously-unknown bugs, neither Intel/XPU-specific -- general Windows support
+gaps in the serving path itself:
+
+1. **`ipc://` ZMQ sockets have no Windows equivalent.** `ft serve`'s frontend/
+   scheduler/tokenizer/detokenizer processes coordinate over five `ipc:///tmp/...`
+   addresses; pyzmq raises `ZMQError: Protocol not supported` binding one on
+   Windows, so the server never started at all. Fixed with `zmq_channel_addr()`
+   (`scheduler/config.py`): POSIX keeps `ipc://`, Windows gets a deterministic
+   loopback TCP port instead, derived via `hashlib` rather than the builtin
+   `hash()` -- each of these processes is a separately-spawned interpreter on
+   Windows (no fork), each with its own randomized `PYTHONHASHSEED`, so the
+   binding and connecting sides would otherwise compute different ports for the
+   supposedly-same address.
+2. **uvicorn's Windows loop factory hardcodes `ProactorEventLoop`, breaking
+   pyzmq's asyncio integration.** Every request into `FrontendAPI.listen`'s
+   `recv_tokenizer.get()` hung until the client timed out, logging (server-side
+   only, never surfaced to the caller) `RuntimeError: Proactor event loop does
+   not implement add_reader family of methods required for zmq`. Setting the
+   process-wide `asyncio` event loop policy does *nothing* here -- uvicorn's
+   `asyncio_loop_factory` constructs `ProactorEventLoop` directly, bypassing
+   the policy entirely. Fixed by passing `loop=asyncio.SelectorEventLoop`
+   explicitly to both `uvicorn.run` and `uvicorn.Config` on Windows.
+
+With both fixed: `ft serve` boots, loads a **real** (not dummy-weight) small
+model -- `Qwen/Qwen2.5-0.5B-Instruct`, downloaded from Hugging Face -- on the
+Arc B60 via the Triton path, and serves genuine, coherent chat completions
+over its OpenAI-compatible API, both plain and streamed, exactly as a real
+client (or the planned chat UI) would call it. This is the first output from
+this port that isn't gibberish from random dummy weights -- an actual small
+model, actually talking.
+
+Not yet exercised: shell mode (`ft shell`, uses the same uvicorn-on-a-thread
+path and should already benefit from fix 2 above, but untested), and `ft
+serve`'s multi-GPU/TP paths (out of scope per this port's single-GPU-first
+direction from the start).
