@@ -50,3 +50,21 @@ def test_survives_a_probe_that_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(backend.torch, "xpu", types.SimpleNamespace(is_available=_boom), raising=False)
     backend.default_device_type.cache_clear()
     assert backend.default_device_type() is None
+
+
+@pytest.mark.skipif(
+    not (hasattr(backend.torch, "xpu") and backend.torch.xpu.is_available()),
+    reason="needs Intel XPU",
+)
+def test_device_module_resolves_torch_xpu_for_an_xpu_device() -> None:
+    """device_module() is the Stream/Event/synchronize/mem_get_info dispatch seam
+    Milestone 3's engine/scheduler fixes hang off of -- confirmed torch.xpu mirrors
+    torch.cuda's API for all of these on real hardware (see docs/intel-port/README.md)."""
+    dev = backend.torch.device("xpu", 0)
+    assert backend.device_module(dev) is backend.torch.xpu
+    assert backend.device_module("xpu") is backend.torch.xpu
+    assert backend.device_module("xpu:0") is backend.torch.xpu
+
+    stream = backend.device_module(dev).Stream()
+    backend.device_module(dev).set_stream(stream)
+    assert backend.device_module(dev).current_stream() == stream
