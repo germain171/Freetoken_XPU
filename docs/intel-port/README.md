@@ -61,12 +61,55 @@ no-`--gpu`-published path now resolves through this instead of hardcoding
 `"cuda"`. Tests: `tests/kernels/test_backend.py`,
 `tests/test_gpu_select.py`.
 
-## Next: Milestone 2
+## Milestone 2 — in progress: porting the format-agnostic Triton kernels
 
-Port the format-agnostic Triton kernels (`activation.py`, `norm.py`,
-`rope.py`, `sampling.py`, `causal_conv1d_triton.py`, `attention.py`,
-`moe_router.py`, `moe_align.py`, `fused_moe.py` in BF16/FP16 mode) — none
-of these depend on an NVIDIA-only number format. Explicitly deferred,
-likely permanently: `nvfp4_*.py` / `mxfp4_moe.py` implement NVIDIA-specific
-4-bit float formats tied to Blackwell hardware features the Arc B60
-(Battlemage/Xe2) doesn't have.
+Target list (none depend on an NVIDIA-only number format): `activation.py`,
+`norm.py`, `rope.py`, `sampling.py`, `causal_conv1d_triton.py`,
+`attention.py`, `moe_router.py`, `moe_align.py`, `fused_moe.py`. Explicitly
+deferred, likely permanently: `nvfp4_*.py` / `mxfp4_moe.py` implement
+NVIDIA-specific 4-bit float formats tied to Blackwell hardware features the
+Arc B60 (Battlemage/Xe2) doesn't have.
+
+### `norm.py` — DONE
+
+`rmsnorm` / `fused_add_rmsnorm` / `gemma_rmsnorm` all verified correct on
+real XPU hardware against a plain-PyTorch reference (`tests/kernels/test_norm_xpu.py`).
+The math itself (`tl.math.rsqrt`, `tl.sum`, `tl.load`/`tl.store`) had nothing
+NVIDIA-specific in it, and its one CUDA import
+(`triton.language.extra.cuda`'s PDL helpers) is inert on XPU because
+`is_sm90_supported()` already degrades to `False` cleanly rather than
+raising (confirmed: it goes through `torch.cuda.is_available()`, doesn't
+assume CUDA is present).
+
+**Real bug found and fixed, not just a portability gap**: `launch_pdl=pdl`
+was being passed straight to the Triton kernel launch unconditionally.
+That's a CUDA-only special-cased launcher option, distinct from an
+ordinary same-named `tl.constexpr` kernel parameter (which `hc.py`,
+`moe_router.py`, and `moe_shared_gate.py` also use, harmlessly — Triton
+binds those as normal arguments since they're declared in the kernel
+signature). Intel's backend rejects the unrecognized special kwarg outright,
+even when its value is `False`:
+```
+KeyError: 'Keyword argument launch_pdl was specified but unrecognised'
+```
+Fixed with a small shared helper, `kernel/backend.py::pdl_launch_kwargs()`,
+that only includes the kwarg on CUDA. `activation.py` has the identical
+bug in the same shape (`launch_pdl=pdl` passed the same unconditional way)
+but isn't fixed yet — no point fixing it in isolation while the file still
+can't run on XPU at all (see below), since there'd be no test to prove it.
+
+### `activation.py` — blocked, needs more than a portability fix
+
+`_fast_tanh`/`_fast_ex2` use `tl.inline_asm_elementwise` with raw NVIDIA
+PTX assembly (`tanh.approx.f32`, `ex2.approx.f32`) — real GPU machine code,
+not portable Triton. Every activation variant except plain GELU (erf) runs
+through one of these. Porting this file means reimplementing those two
+fast-math paths with portable Triton ops (or Intel-specific fast
+approximations, if any turn out to exist) — real numerics work, not a
+search-and-replace. Picking this up after clearing the rest of the target
+list.
+
+### Next up
+
+`rope.py` or `sampling.py` — same "check for raw PTX / CUDA-only imports
+first, don't assume format-agnostic means portable" process as `norm.py`.
