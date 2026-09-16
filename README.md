@@ -10,6 +10,12 @@
 | <a href="https://www.flashml.ai/"><b>Download</b></a> | <a href="https://arxiv.org/abs/2608.16157"><b>Paper</b></a> | <a href="https://join.slack.com/t/flashml/shared_invite/zt-3zpdh5j10-9dwTXrgLiqpVxizhA9KVbA"><b>Developer Slack</b></a> | <a href="https://discord.gg/MsA277cJzZ"><b>Community Discord</b></a> | <a href="https://github.com/FlashML-org/FreeToken/issues/482"><b>Community WeChat</b></a> |
 </p>
 
+> **This is a private fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken).**
+> All of the design and code below is the original FreeToken team's work — see the
+> [Citation](#citation) and [Acknowledgment](#acknowledgment) sections. This fork exists
+> to explore adapting the engine beyond its current NVIDIA-only support; nothing here
+> should be read as this team's own claim of authorship over the upstream project.
+
 
 Unlock datacenter-class intelligence on the hardware you already own — Run 290B+ frontier MoE models locally on your gaming PC at blistering interactive speeds.
 
