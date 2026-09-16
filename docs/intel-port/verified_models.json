@@ -1,0 +1,10 @@
+[
+  {
+    "id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "weights_gb": 0.92,
+    "fit": "tight",
+    "gpu": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "backend": "xpu",
+    "verified_at": "2026-09-16T17:19:30Z"
+  }
+]
