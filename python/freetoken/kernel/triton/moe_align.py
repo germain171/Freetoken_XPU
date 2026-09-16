@@ -64,6 +64,7 @@ def _moe_align_small(
     num_tokens_post_pad_ptr,
     cumsum_ptr,        # scratch [effective_E+1]: spills cumsum across the barrier
     fill_counter_ptr,  # scratch [effective_E]: scatter rank counters
+    nblk_scratch_ptr,  # scratch [effective_E]: round-trips nblk on non-CUDA backends, see ROUNDTRIP_NBLK
     numel,
     sentinel,
     effective_E: tl.constexpr,
@@ -71,6 +72,7 @@ def _moe_align_small(
     N_PAD: tl.constexpr,   # next_pow2(numel)
     HIST: tl.constexpr,    # next_pow2(effective_E+1) -> top bin is a spare for invalid ids
     FILL: tl.constexpr,
+    ROUNDTRIP_NBLK: tl.constexpr,
 ):
     tn = tl.arange(0, N_PAD)
     tmask = tn < numel
@@ -90,6 +92,19 @@ def _moe_align_small(
     tl.store(cumsum_ptr + effective_E, npp)
     tl.store(num_tokens_post_pad_ptr, npp)
     tl.store(fill_counter_ptr + le, 0, mask=m_e)
+
+    if ROUNDTRIP_NBLK:
+        # Confirmed live on Intel's backend: nblk traces back through tl.histogram()
+        # above, and using it directly -- still register-resident -- as both a dynamic
+        # tl.range trip count (tl.max(nblk, 0)) and a per-lane store mask (j < nblk)
+        # below silently drops nearly every store in the loop right after this, even
+        # though nblk's own values read back correct when stored/inspected directly
+        # (isolated in docs/intel-port/README.md). Round-tripping it through global
+        # memory (store, barrier, reload) fixes it; excl_blk needs no such treatment --
+        # isolated separately, only nblk is the tainted value.
+        tl.store(nblk_scratch_ptr + le, nblk, mask=m_e)
+        tl.debug_barrier()
+        nblk = tl.load(nblk_scratch_ptr + le, mask=m_e, other=0)
 
     # expert_ids: each expert lane writes its own padded block range (register-only)
     for j in tl.range(0, tl.max(nblk, 0)):
@@ -256,6 +271,7 @@ def moe_align_block_size(
         # of a live tuned search; forced-fixed beat live-tuned by 25-38% on the
         # atomic-heavy kernels because do_bench noise picks bad winners).
         num_warps = triton.next_power_of_2(min(16, max(2, numel // 32)))
+        nblk_scratch = torch.empty((effective_E,), dtype=torch.int32, device=device)
         _moe_align_small[(1,)](
             topk_ids,
             sorted_token_ids,
@@ -263,6 +279,7 @@ def moe_align_block_size(
             num_tokens_post_pad,
             cumsum,
             fill_counter,
+            nblk_scratch,
             numel,
             numel,          # sentinel
             effective_E,
@@ -270,6 +287,7 @@ def moe_align_block_size(
             triton.next_power_of_2(numel),
             triton.next_power_of_2(effective_E + 1),
             1024,           # FILL
+            ROUNDTRIP_NBLK=default_device_type() != "cuda",
             num_warps=num_warps,
             num_stages=3,
         )
