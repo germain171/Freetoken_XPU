@@ -98,16 +98,40 @@ bug in the same shape (`launch_pdl=pdl` passed the same unconditional way)
 but isn't fixed yet — no point fixing it in isolation while the file still
 can't run on XPU at all (see below), since there'd be no test to prove it.
 
-### `activation.py` — blocked, needs more than a portability fix
+### `activation.py` — DONE: the one file that needed real numerics work
 
-`_fast_tanh`/`_fast_ex2` use `tl.inline_asm_elementwise` with raw NVIDIA
-PTX assembly (`tanh.approx.f32`, `ex2.approx.f32`) — real GPU machine code,
-not portable Triton. Every activation variant except plain GELU (erf) runs
-through one of these. Porting this file means reimplementing those two
-fast-math paths with portable Triton ops (or Intel-specific fast
-approximations, if any turn out to exist) — real numerics work, not a
-search-and-replace. Picking this up after clearing the rest of the target
-list.
+`_fast_tanh`/`_fast_ex2` used `tl.inline_asm_elementwise` with raw NVIDIA
+PTX assembly (`tanh.approx.f32`, `ex2.approx.f32`) — real GPU machine
+code, not portable Triton. Every activation variant except plain GELU
+(erf) ran through one of these, so this genuinely needed reimplementing
+the fast-math paths, not a search-and-replace.
+
+Checked for a portable "fast" equivalent before falling back to exact
+math: `triton.language.extra.libdevice` lists `fast_tanhf`/`fast_expf` in
+its interface, but calling either raises `AttributeError: module
+'triton.language.extra.intel.libdevice' has no attribute 'fast_tanhf'` --
+not implemented on Intel's backend. Confirmed instead, individually, on
+real hardware: `libdevice.tanh` (exact, not the hardware approximation)
+and `tl.exp2` (a portable **core**-Triton primitive, not a
+libdevice/CUDA-specific call -- already used elsewhere in this codebase,
+e.g. `causal_conv1d_triton.py`) both work correctly.
+
+Both helpers now take a `USE_FAST_PTX: tl.constexpr`, resolved once in
+Python via `kernel.backend.default_device_type() == "cuda"` -- CUDA keeps
+the original raw-PTX path unchanged (no performance regression on the
+platform this was tuned for), everywhere else uses the confirmed-portable
+fallback (marginally slower than the hardware approximation, correctness-
+neutral). Also picked up the same `launch_pdl` bug as `norm.py` (fixed
+with the same `pdl_launch_kwargs()` helper) and the `is_cuda` ->
+`is_cpu`/`is_contiguous` guard split.
+
+Verified on real XPU hardware against PyTorch references for all five
+variants: SILU, GELU (erf), GELU_TANH, SWIGLUOAI, and SWIGLU_CLAMP (the
+latter two with a deliberately wide input range so the gate/up clamping
+actually triggers, not just the unclamped middle of the range), plus the
+`out=` in-place-write code path specifically (a separate branch from the
+allocate-fresh path, worth its own check). Tests:
+`tests/kernels/test_activation_xpu.py`.
 
 ### `rope.py` — DONE
 
