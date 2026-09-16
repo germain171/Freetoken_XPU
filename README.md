@@ -10,11 +10,17 @@
 | <a href="https://www.flashml.ai/"><b>Download</b></a> | <a href="https://arxiv.org/abs/2608.16157"><b>Paper</b></a> | <a href="https://join.slack.com/t/flashml/shared_invite/zt-3zpdh5j10-9dwTXrgLiqpVxizhA9KVbA"><b>Developer Slack</b></a> | <a href="https://discord.gg/MsA277cJzZ"><b>Community Discord</b></a> | <a href="https://github.com/FlashML-org/FreeToken/issues/482"><b>Community WeChat</b></a> |
 </p>
 
-> **This is a private fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken).**
+> **This fork is [Freetoken_XPU](https://github.com/germain171/Freetoken_XPU), a private fork of
+> [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken).**
 > All of the design and code below is the original FreeToken team's work — see the
 > [Citation](#citation) and [Acknowledgment](#acknowledgment) sections. This fork exists
 > to explore adapting the engine beyond its current NVIDIA-only support; nothing here
 > should be read as this team's own claim of authorship over the upstream project.
+>
+> The Intel-port work in this fork (everything under `docs/intel-port/`, the XPU
+> device-generic fixes, and the Triton/Intel bug fixes) was built with
+> [Claude Code](https://claude.com/claude-code) (model: Claude Sonnet 5), directed by
+> the repo owner. See `docs/intel-port/README.md` for the full attribution note.
 >
 > Progress notes: [docs/intel-port/](docs/intel-port/README.md).
 

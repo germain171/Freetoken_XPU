@@ -1,9 +1,17 @@
 # Intel backend exploration — working notes
 
-Private fork exploring whether FreeToken's engine can run on Intel GPUs
-(Arc B-series and up), starting from the Triton fallback path. See the
-main README's fork notice and the upstream project/paper for what this
-*isn't* — none of the core engine design here is ours.
+Private fork ([Freetoken_XPU](https://github.com/germain171/Freetoken_XPU)) exploring whether
+FreeToken's engine can run on Intel GPUs (Arc B-series and up), starting from the Triton
+fallback path. See the main README's fork notice and the upstream project/paper for what
+this *isn't* — none of the core engine design here is ours.
+
+**Attribution**: the work documented in this file (device-generic fixes, the Triton/Intel
+kernel bug investigations and fixes, the test suites, and this write-up itself) was
+produced by [Claude Code](https://claude.com/claude-code) running Claude Sonnet 5,
+directed and reviewed by the repo owner at every step, with every claim in this document
+verified by actually running the tests on real Intel Arc B60 hardware rather than taken
+on faith. Nothing here should be read as a claim of authorship over the upstream
+FreeToken project (see the main README's Citation/Acknowledgment sections).
 
 ## Milestone 0 — DONE: Triton-on-Intel-XPU works on this hardware
 
