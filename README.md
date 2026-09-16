@@ -15,6 +15,8 @@
 > [Citation](#citation) and [Acknowledgment](#acknowledgment) sections. This fork exists
 > to explore adapting the engine beyond its current NVIDIA-only support; nothing here
 > should be read as this team's own claim of authorship over the upstream project.
+>
+> Progress notes: [docs/intel-port/](docs/intel-port/README.md).
 
 
 Unlock datacenter-class intelligence on the hardware you already own — Run 290B+ frontier MoE models locally on your gaming PC at blistering interactive speeds.
