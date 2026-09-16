@@ -222,3 +222,39 @@ routing, a silent wrong answer is a correctness landmine, not a crash you'd
 notice immediately. Don't assume any other seemingly-clean file is safe
 without the same real-hardware verification this whole effort has been
 built around from Milestone 0 onward.
+
+### `attention.py` — partially done: `paged_attention` verified, two siblings still untested
+
+Fixed for real, not just relaxed: all four `.is_cuda` asserts (same `not
+x.is_cpu` treatment as `rope.py`), plus `_optin_smem_bytes()`, which called
+`torch.cuda.get_device_properties()` unconditionally to size shared-memory
+tiles. That one needed no new fallback logic -- `_select_extend_tile()`
+already treats a `0` "unknown" budget as "pick the conservative small
+tiles," so `_optin_smem_bytes` just needed to return `0` instead of
+crashing when `torch.cuda.is_available()` is `False`.
+
+Deliberately tested `paged_attention` specifically, not just because it's
+the smallest of the file's three entry points: `_paged_attention_kernel`
+uses `for start in range(0, kv_len, BLOCK_N)`, where `kv_len` is a
+genuinely runtime, data-dependent value loaded from `indptr` -- the same
+*category* of data-dependent-trip-count loop as `moe_align.py`'s
+still-unresolved bug (there via `tl.range`, here via plain `range()`
+inside `@triton.jit`). Given that history, "looks fine" wasn't going to be
+good enough on its own here.
+
+**Result: all three variants (plain causal, sliding window, and attention
+sinks) matched a hand-written reference exactly on real hardware.** Useful
+negative evidence alongside the `moe_align.py` finding: whatever broke
+`_fill_and_count` is not a blanket "dynamic-trip-count loops are broken on
+this backend" problem -- it's something more specific to that kernel's
+exact construction, not a general hazard to assume into every other file
+that happens to loop a runtime number of times. Tests:
+`tests/kernels/test_paged_attention_xpu.py`.
+
+**Not yet verified**: `decode_paged_attention` (split-K decode, stage1/stage2
+online-softmax merge across two separate kernels) and `extend_paged_attention`
+(the shared-memory-tile-aware prefill/extend path `_select_extend_tile`
+actually feeds into). Both got the same `is_cuda` -> `is_cpu` guard fix
+applied, but per the `moe_align.py` lesson, an untested "should be fine"
+here means exactly that -- unverified, not confirmed. Test those two
+before relying on either.
