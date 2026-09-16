@@ -51,6 +51,8 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.backend import default_device_type
+
 _SMALL_CAP = 1024  # fused single-CTA path for numel <= this (covers all decode shapes)
 
 
@@ -117,6 +119,7 @@ def _fill_and_count(
     effective_E: tl.constexpr,
     HIST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SKIP_ZERO_BINS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -132,7 +135,16 @@ def _fill_and_count(
     e_h = tl.where(valid, e, HIST - 1)  # invalid -> spare top bin (>= effective_E)
     h = tl.histogram(e_h, HIST)
     le = tl.arange(0, HIST)
-    tl.atomic_add(counts_ptr + le, h, mask=(le < effective_E) & (h > 0))
+    mask = le < effective_E
+    if SKIP_ZERO_BINS:
+        # Skips a correctness-neutral zero-add per untouched bin -- CUDA-only:
+        # confirmed live, a mask built from tl.histogram()'s own output
+        # (h > 0) silently zeros the whole atomic_add on Intel's backend,
+        # even though an unmasked add of the same h, or masking with an
+        # unrelated self-referential value, both work fine there. Specific
+        # to a histogram-derived predicate feeding atomic_add.
+        mask = mask & (h > 0)
+    tl.atomic_add(counts_ptr + le, h, mask=mask)
 
 
 @triton.jit
@@ -281,6 +293,7 @@ def moe_align_block_size(
         effective_E,
         triton.next_power_of_2(effective_E + 1),
         BLOCK_SIZE=256,
+        SKIP_ZERO_BINS=default_device_type() == "cuda",
         num_warps=8,
         num_stages=3,
     )
