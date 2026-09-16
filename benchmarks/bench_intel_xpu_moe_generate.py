@@ -1,0 +1,189 @@
+"""MoE correctness + throughput check on the Intel-XPU Triton fallback path
+(docs/intel-port/README.md), using the REAL Qwen3-Coder-30B-A3B-Instruct
+architecture shape (Qwen/Qwen3-Coder-30B-A3B-Instruct's config.json:
+hidden_size=2048, moe_intermediate_size=768, num_experts_per_tok=8,
+head_dim=128, 32/4 GQA heads, vocab_size=151936), scaled down in DEPTH and
+EXPERT COUNT ONLY (num_hidden_layers, num_experts) so the dummy bf16 weights
+fit on a single Arc B60 without the CPU/host expert-offload backend --
+kernel-level correctness (routing, moe_align, the fused-expert GEMM) doesn't
+depend on how many layers or experts there are, only on real per-expert
+tensor shapes and a real top-8-of-N routing decision, both of which this
+config keeps genuine.
+
+--moe-strategy is pinned to "fused" (GPU-resident experts, the exact code
+path kernel/triton/moe_router.py + moe_align.py + fused_moe.py were verified
+on in Milestone 2) -- "auto" would resolve a MoE model to the offload/hybrid
+family by default, which is untested on this backend and a separate,
+larger piece of follow-up work (see docs/intel-port/README.md's TODO list).
+
+This is a correctness/plumbing check first, a throughput number second: the
+real Qwen3-Coder-30B-A3B-Instruct model (48 layers, 128 experts, Q4_K_M GGUF)
+was separately benchmarked directly with llama.cpp/llama-bench on the same
+GPU for comparison -- see docs/intel-port/README.md. The two numbers are
+NOT a fair apples-to-apples comparison (different depth, expert count,
+weight values, and crucially quantization: this script's weights are random
+bf16, llama.cpp's are real Q4_K_M) -- this script's throughput number exists
+to characterize where FreeToken's fused-MoE path sits at a proportionate
+scale, not to claim parity or superiority against llama.cpp's number.
+
+CAUTION (see docs/intel-port/README.md's TODO list): a full LLM(...) boot of a
+config like this one drove system RAM to its physical limit three times in one
+session on the reference machine, including at a trivially small shape (2
+layers, 8 experts, hidden_size=256 -- a ~155 MB model). Every individual step
+of the boot sequence (meta-device construction, dummy-weight generation,
+load_state_dict) was verified safe and correct in isolation for that same
+small config; the instability only appeared during a full end-to-end boot,
+and specifically when launched shortly after a previous run had been
+force-killed. Give the GPU driver time to settle between runs -- don't
+relaunch this script immediately after killing a previous invocation.
+
+Run: PYTHONPATH=python python benchmarks/bench_intel_xpu_moe_generate.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+
+@dataclass(frozen=True)
+class MoeShape:
+    hidden_size: int = 2048
+    moe_intermediate_size: int = 768
+    num_hidden_layers: int = 8
+    num_experts: int = 16
+    num_experts_per_tok: int = 8  # real value -- exercises real top-8 routing
+    num_attention_heads: int = 32
+    num_key_value_heads: int = 4
+    head_dim: int = 128
+    vocab_size: int = 151936  # real value -- matches the real tokenizer
+    # NOT the real model's 262144: RotaryEmbedding precomputes a cos/sin cache
+    # sized to this directly (kernel/../layers/rotary.py), and other context-length-
+    # proportional buffers may too -- there's no reason this correctness/throughput
+    # check needs anywhere near a 256K context, so keep it modest deliberately.
+    max_position_embeddings: int = 8192
+
+
+def _write_config(model_dir: Path, shape: MoeShape) -> None:
+    config = {
+        "_name_or_path": "intel-port-bench-qwen3-moe-scaled",
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "bos_token_id": 151643,
+        "decoder_sparse_step": 1,
+        "eos_token_id": 151645,
+        "head_dim": shape.head_dim,
+        "hidden_act": "silu",
+        "hidden_size": shape.hidden_size,
+        "initializer_range": 0.02,
+        "intermediate_size": shape.moe_intermediate_size,
+        "max_position_embeddings": shape.max_position_embeddings,
+        "max_window_layers": shape.num_hidden_layers,
+        "mlp_only_layers": [],
+        "model_type": "qwen3_moe",
+        "moe_intermediate_size": shape.moe_intermediate_size,
+        "norm_topk_prob": True,
+        "num_attention_heads": shape.num_attention_heads,
+        "num_experts": shape.num_experts,
+        "num_experts_per_tok": shape.num_experts_per_tok,
+        "num_hidden_layers": shape.num_hidden_layers,
+        "num_key_value_heads": shape.num_key_value_heads,
+        "output_router_logits": False,
+        "rms_norm_eps": 1e-06,
+        "rope_scaling": None,
+        "rope_theta": 10000000,
+        "router_aux_loss_coef": 0.001,
+        "sliding_window": None,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+        "transformers_version": "4.52.3",
+        "use_cache": True,
+        "use_sliding_window": False,
+        "vocab_size": shape.vocab_size,
+    }
+    (model_dir / "config.json").write_text(json.dumps(config, indent=2))
+
+
+def _build_model_dir(shape: MoeShape, out_dir: Path) -> Path:
+    import huggingface_hub
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_config(out_dir, shape)
+    snapshot = Path(huggingface_hub.snapshot_download(
+        "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+        allow_patterns=["tokenizer*", "vocab.json", "merges.txt", "generation_config.json"],
+    ))
+    for f in snapshot.iterdir():
+        if f.is_file():
+            (out_dir / f.name).write_bytes(f.read_bytes())
+    return out_dir
+
+
+def _time_call(llm, prompt_ids: list[int], sampling_params) -> float:
+    start = time.perf_counter()
+    llm.generate([prompt_ids], sampling_params)
+    return time.perf_counter() - start
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--num-layers", type=int, default=8)
+    parser.add_argument("--num-experts", type=int, default=16)
+    parser.add_argument("--top-k", type=int, default=8)
+    parser.add_argument("--hidden-size", type=int, default=2048)
+    parser.add_argument("--moe-intermediate-size", type=int, default=768)
+    parser.add_argument("--vocab-size", type=int, default=151936)
+    parser.add_argument("--prefill-len", type=int, default=512)
+    parser.add_argument("--decode-steps", type=int, default=128)
+    args = parser.parse_args()
+
+    from freetoken.core import SamplingParams
+    from freetoken.llm import LLM
+
+    shape = MoeShape(
+        num_hidden_layers=args.num_layers, num_experts=args.num_experts,
+        num_experts_per_tok=args.top_k, hidden_size=args.hidden_size,
+        moe_intermediate_size=args.moe_intermediate_size, vocab_size=args.vocab_size,
+    )
+    model_dir = _build_model_dir(shape, Path("benchmarks") / ".bench_qwen3_moe")
+    print(f"Built synthetic Qwen3-MoE config at {model_dir} "
+          f"(layers={shape.num_hidden_layers}, experts={shape.num_experts}, "
+          f"top-{shape.num_experts_per_tok}, hidden={shape.hidden_size}, "
+          f"moe_intermediate={shape.moe_intermediate_size})")
+
+    llm = LLM(
+        model_path=str(model_dir), dtype=torch.bfloat16, cuda_graph_max_bs=0,
+        use_dummy_weight=True, moe_strategy="fused",
+    )
+    print(f"Engine booted on device: {llm.device} -- MoE routing/align/fused-GEMM "
+          f"kernels all live on the real forward path now, not just kernel unit tests.")
+
+    greedy = SamplingParams(max_tokens=8, temperature=0.0)
+    warmup_prompt = list(range(2, 2 + 16))
+    _time_call(llm, warmup_prompt, greedy)
+    print("Warmup done -- MoE routing executed without error.")
+
+    prefill_prompt = list(range(2, 2 + args.prefill_len))
+    prefill_time = _time_call(llm, prefill_prompt, SamplingParams(max_tokens=1, temperature=0.0))
+    prefill_tok_s = args.prefill_len / prefill_time
+    print(f"Prefill: {args.prefill_len} tokens in {prefill_time * 1000:.1f} ms "
+          f"-> {prefill_tok_s:.0f} tok/s")
+
+    decode_prompt = list(range(2, 2 + 8))
+    decode_time = _time_call(llm, decode_prompt, SamplingParams(max_tokens=args.decode_steps, temperature=0.0))
+    decode_tok_s = (args.decode_steps - 1) / decode_time
+    print(f"Decode: ~{args.decode_steps} tokens in {decode_time * 1000:.1f} ms "
+          f"-> {decode_tok_s:.1f} tok/s (bs=1)")
+
+    llm.shutdown()
+    print("Shutdown OK -- no crash across load, routing, prefill, and decode.")
+
+
+if __name__ == "__main__":
+    main()

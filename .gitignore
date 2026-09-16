@@ -228,3 +228,4 @@ benchmarks/cross_framework
 # local e2e/bench artifacts (harnesses may run with repo cwd)
 /results/
 /benchmarks/.bench_dense_llama/
+/benchmarks/.bench_qwen3_moe/
