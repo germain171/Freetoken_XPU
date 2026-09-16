@@ -726,6 +726,31 @@ FreeToken's own MoE correctness path was checked separately (not against
 this specific model) -- see the TODO list for why a like-for-like MoE
 throughput number isn't in this table yet.
 
+### First real MoE generation on Intel XPU
+
+A full `LLM(...)` boot (`benchmarks/bench_intel_xpu_moe_generate.py`) of a
+`Qwen3MoeForCausalLM` config -- same architecture as the real
+Qwen3-Coder-30B-A3B-Instruct above, scaled to 2 layers / 8 experts / top-4 /
+`hidden_size=256` so dummy bf16 weights are trivially small, `moe_strategy=
+"fused"` -- ran cleanly end to end: model load, MoE routing, `moe_align`,
+the fused-expert GEMM, prefill, decode, and shutdown, with zero crashes.
+This is the real prize of the investigation above: the router/align/fused-
+GEMM kernels this port verified in isolation in Milestone 2 now run
+correctly together, through the actual engine, on Intel XPU.
+
+- **Prefill**: 64 tokens in 1354.5 ms -> ~47 tok/s
+- **Decode (bs=1)**: ~16 tokens in 82.3 ms -> ~182 tok/s
+
+These numbers are not meaningful on their own -- a 2-layer, hidden_size=256
+model is dominated by fixed per-request/per-step overhead, not real compute,
+and the first prefill call pays a ~53s one-time Triton JIT compile for every
+never-before-seen MoE kernel shape (subsequent calls are fast, matching the
+pattern already seen in Milestone 3). They're recorded here as evidence the
+path works, not as a throughput claim. A real MoE throughput number at a
+scale worth comparing against llama.cpp's number above needs the
+offload/hybrid backend (see TODO) since the real model's expert weights
+don't fit resident on one Arc B60.
+
 ## TODO
 
 - **Review [FlashML-org/FreeToken#79](https://github.com/FlashML-org/FreeToken/issues/79)
@@ -742,34 +767,39 @@ throughput number isn't in this table yet.
   how this Intel work could eventually be proposed, if it ever leaves private-fork status
   (per `AGENTS.md`: roadmap items are discussed with maintainers before implementation --
   nothing here has been proposed upstream yet).
-- **A full `LLM()`/`Engine()` boot of a Qwen3-MoE config drove system RAM (not just VRAM)
-  to its physical limit three separate times in one session** -- twice at a config close to
-  the real Qwen3-Coder-30B-A3B-Instruct shape (`hidden_size=2048`, scaled down only in layer/
-  expert count), once even at a trivially small one (`hidden_size=256`, 2 layers, 8 experts,
-  top-4 -- a ~155 MB model). Each time the process was killed before an actual OOM crashed
-  the machine.
+- ~~A full `LLM()`/`Engine()` boot of a Qwen3-MoE config drove system RAM to its physical
+  limit three times~~ **RESOLVED -- root cause was a bug in the benchmark script itself, not
+  FreeToken.** `bench_intel_xpu_moe_generate.py`'s `_build_model_dir()` copied every file out
+  of the shared HuggingFace Hub cache snapshot directory (`for f in snapshot.iterdir(): ...`)
+  instead of only the intended tokenizer files. Because the real
+  `Qwen/Qwen3-Coder-30B-A3B-Instruct` `config.json` had separately been fetched into that
+  same shared cache earlier in the investigation (to read the real architecture for this
+  script's defaults), every run silently copied that real 128-expert/48-layer config over
+  the synthetic scaled-down one -- *after* `_write_config()` had just written the correct
+  small version, so the printed "Built synthetic config" log line and the actual file on
+  disk moments later disagreed. `create_model()`, `_make_dummy_weight_state_dict()`, and
+  `model.load_state_dict()` were all independently verified correct and safe in isolation
+  throughout this investigation (see the git history around this line) precisely because
+  they were never the problem -- the model being constructed was never the small one this
+  session intended. Fixed by copying only the named tokenizer filenames, and by writing the
+  synthetic config *after* the tokenizer copy so nothing can overwrite it. A full small-scale
+  MoE boot now runs cleanly end to end -- see the results below.
 
-  **What's been ruled out, step by step, each verified directly and safely on real hardware
-  for the exact small config that still failed end-to-end:**
-  - `create_model()` under `torch.device("meta")` (the real engine's actual construction
-    path, not an approximation): state_dict shapes and total size come back exactly
-    correct -- 83,302,144 elements, ~155 MB at bf16, every expert/attention/embedding
-    tensor the right shape.
-  - `_make_dummy_weight_state_dict(model_state, device=xpu)`: allocates exactly 158.88 MB
-    on the real device, confirmed via `torch.xpu.mem_get_info()` before/after.
-  - `model.load_state_dict(...)`: completes with no additional memory movement.
-
-  Every individual step of the real boot sequence is correct and safe in isolation. The
-  instability only ever appeared during a *full* `LLM(...)` boot, and specifically when
-  launched again shortly after a previous run had been force-killed -- consistent with the
-  Intel/Level-Zero driver stack on Windows not having fully released a killed process's GPU
-  context before the next process starts, rather than a specific line of FreeToken/Triton
-  code being wrong. This is a real, reproducible operational hazard worth documenting even
-  without a pinpointed root cause: **avoid rapidly relaunching engine-boot processes on this
-  backend after force-killing one; give the driver time to settle (or reboot) first.** Follow-up:
-  reproduce from a freshly-booted machine (no prior killed GPU processes in the session) to
-  confirm whether a clean-start full boot is actually stable, since every isolated piece of
-  the pipeline already is.
+  **A separate, real, upstream driver bug was found along the way and is worth keeping the
+  fix for regardless**: [pytorch/pytorch#177714](https://github.com/pytorch/pytorch/issues/177714)
+  and [intel/intel-extension-for-pytorch#851](https://github.com/intel/intel-extension-for-pytorch/issues/851)
+  document that Intel's Level-Zero driver, on Battlemage GPUs (Arc B-series, including this
+  port's B60), can fail to raise a normal recoverable `torch.OutOfMemoryError` and instead
+  crash the whole process fatally (`UR_RESULT_ERROR_DEVICE_LOST`), sometimes reporting an
+  "allocated" figure larger than the device's actual total capacity -- confirmed by a
+  PyTorch/Intel maintainer to be a driver issue, not a PyTorch one, already fixed for some
+  Battlemage SKUs and not yet for others. The maintainer-endorsed workaround,
+  `torch.xpu.set_per_process_memory_fraction(1.0)` called once early, is now applied in
+  `gpu_select.py::bind_assigned_gpu()` for every XPU process this port starts -- it turns any
+  future genuine OOM into a clean, catchable Python exception instead of a process crash (or
+  worse, the kind of runaway system-memory pressure hit while chasing the bug above). Kept
+  even though it wasn't the actual cause here, since it's cheap, upstream-endorsed, and a
+  real safety improvement for any future genuine OOM on this hardware.
 - **The offload/hybrid/cpu MoE strategies are entirely untested on XPU.** Everything in
   this port so far uses `moe_strategy="fused"` (GPU-resident experts) deliberately -- the
   `auto` default resolves a MoE model to the offload family, which likely carries its own
