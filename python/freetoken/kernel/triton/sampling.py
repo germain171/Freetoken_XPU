@@ -31,6 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.backend import default_device_type
 from freetoken.kernel.triton.autotune_cache import autotune_cache_kwargs
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,16 @@ _MIN_CHUNK = 4096  # do not split a row finer than this
 
 @cache
 def _num_sm(device):
+    """Count of this device's SM-equivalent scheduling units, used only for grid-
+    sizing heuristics (how many CTAs can run in genuine parallel) -- a suboptimal
+    value costs performance, not correctness, so this doesn't need to be exact.
+
+    Intel calls the same architectural level a "subslice" (its own docs: "for
+    subslice read SM, and for EU read CUDA core" -- gpu_subslice_count is the
+    analog, not max_compute_units, which corresponds to EU/CUDA-core count, a
+    finer granularity)."""
+    if default_device_type() == "xpu":
+        return torch.xpu.get_device_properties(device).gpu_subslice_count
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
@@ -236,7 +247,9 @@ _UGEN = {}
 
 
 def _gen_u(B, device, seed, offset):
-    if torch.cuda.is_current_stream_capturing():
+    # torch.xpu mirrors this CUDA-graph-capture check under the same name, so this
+    # only needs dispatching to the tensor's own device type, not a CUDA-only call.
+    if getattr(torch, device.type).is_current_stream_capturing():
         return torch.rand(B, device=device, dtype=torch.float32)
     g = _UGEN.get(device)
     if g is None:
