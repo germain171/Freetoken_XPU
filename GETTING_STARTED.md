@@ -20,25 +20,46 @@ open TODOs), see [docs/intel-port/README.md](docs/intel-port/README.md).
 
 ## Install
 
-From this repo's root, into the Python environment described above:
+Everything this fork needs lives in a project-local virtualenv at `.venv/` (not
+system/global site-packages -- keeps this multi-GB dependency set contained to
+the project folder and out of the way of unrelated Python work on the machine):
 
 ```bash
-pip install -e ".[accel]"
-```
-
-A handful of dependencies this fork's testing surfaced as needed but not always
-already present (the exact set depends on what's already in your environment):
-
-```bash
-pip install uvicorn fastapi huggingface_hub transformers pyzmq partial-json-parser \
-            einops gguf modelscope openai pillow prompt_toolkit pydantic safetensors \
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/xpu torch torchvision torchaudio
+.venv\Scripts\python.exe -m pip install uvicorn fastapi huggingface_hub "transformers>=5.16,<5.17" pyzmq partial-json-parser \
+            einops gguf modelscope openai pillow prompt_toolkit pydantic safetensors "msgpack>=1.1,<2" \
             apache-tvm-ffi==0.1.13.post3 flashlib==0.3.0
 ```
+
+**Do not run these two installs concurrently** -- both write into the same
+`.venv`, and a real collision was hit doing this: `flashlib` pulls in
+`triton-windows` as a dependency, which installs into the same `triton`
+top-level package as `triton-xpu` and silently clobbers its Intel backend
+files (`ImportError: cannot import name 'intel' from
+triton._C.libtriton`). If that happens, fix it with:
+
+```bash
+.venv\Scripts\python.exe -m pip uninstall -y triton-windows
+.venv\Scripts\python.exe -m pip install --force-reinstall --no-deps --index-url https://download.pytorch.org/whl/xpu triton-xpu==3.8.0
+```
+
+`pip install -e ".[accel]"` (the normal way to install the package itself)
+does **not** work on this fork as-is: `setup.py` unconditionally requires
+`CUDA_HOME` to build a CUDA-only native extension
+(`freetoken.kernel._pinned_tensor`) that this Intel port doesn't need. This
+isn't a blocker in practice -- `web/launcher.py` runs `ft serve` via
+`python -m freetoken.cli serve` with `PYTHONPATH` pointing straight at the
+`python/` source tree, bypassing the build/install step entirely. Only the
+direct `ft serve` CLI usage in the next section needs the package actually
+installed (via the `ft` console-script entry point), so use the
+`PYTHONPATH`-based invocation shown there instead if you hit the `CUDA_HOME`
+error.
 
 ## Run the web app (recommended first step)
 
 ```bash
-python web/launcher.py
+.venv\Scripts\python.exe web/launcher.py
 ```
 
 Then open **http://127.0.0.1:8900/** in a browser. This:
@@ -58,8 +79,12 @@ instance you started yourself instead.
 
 ## Run `ft serve` / benchmarks directly
 
+Without an installed `ft` console script (see the `CUDA_HOME` note above), run
+the CLI module directly with `PYTHONPATH` set to the source tree, same as
+`launcher.py` does:
+
 ```bash
-ft serve --model-path <path-or-hf-id> --cuda-graph-max-bs 0 --cors-origins "*"
+PYTHONPATH=python .venv/Scripts/python.exe -m freetoken.cli serve --model-path <path-or-hf-id> --cuda-graph-max-bs 0 --cors-origins "*"
 ```
 
 `--cuda-graph-max-bs 0` disables CUDA graph capture, which has no Intel-XPU
@@ -67,8 +92,8 @@ equivalent yet (see `docs/intel-port/README.md`). The included throughput/
 correctness benchmarks:
 
 ```bash
-python benchmarks/bench_intel_xpu_generate.py       # dense model, synthetic weights
-python benchmarks/bench_intel_xpu_moe_generate.py   # MoE model, synthetic weights
+PYTHONPATH=python .venv/Scripts/python.exe benchmarks/bench_intel_xpu_generate.py       # dense model, synthetic weights
+PYTHONPATH=python .venv/Scripts/python.exe benchmarks/bench_intel_xpu_moe_generate.py   # MoE model, synthetic weights
 ```
 
 Both build a synthetic checkpoint at the given (or default) size and dtype --

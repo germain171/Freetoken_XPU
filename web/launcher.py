@@ -178,6 +178,45 @@ def recommend(hw: dict) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Locally cached models -- already downloaded, no need to fetch again
+# ---------------------------------------------------------------------------
+
+def get_cached_models() -> dict[str, dict]:
+    """model_id -> {path, size_gb} for every model already in the local HF cache,
+    so the UI can offer "Open chat" / "Delete model" instead of re-downloading."""
+    from huggingface_hub import scan_cache_dir
+
+    out: dict[str, dict] = {}
+    try:
+        info = scan_cache_dir()
+    except Exception:
+        return out
+    for repo in info.repos:
+        if repo.repo_type != "model" or not repo.revisions:
+            continue
+        # last_modified revision is the one actually resolved by "main" in practice
+        revision = max(repo.revisions, key=lambda r: r.last_modified)
+        out[repo.repo_id] = {
+            "path": str(revision.snapshot_path),
+            "size_gb": round(repo.size_on_disk / (1 << 30), 2),
+        }
+    return out
+
+
+def delete_cached_model(model_id: str) -> bool:
+    from huggingface_hub import scan_cache_dir
+
+    info = scan_cache_dir()
+    matches = [r for r in info.repos if r.repo_id == model_id and r.repo_type == "model"]
+    if not matches:
+        return False
+    revision_hashes = [rev.commit_hash for repo in matches for rev in repo.revisions]
+    strategy = info.delete_revisions(*revision_hashes)
+    strategy.execute()
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Download jobs
 # ---------------------------------------------------------------------------
 _jobs: dict[str, dict] = {}
@@ -497,6 +536,17 @@ def main() -> None:
     @app.get("/api/verified")
     def api_verified():
         return {"models": load_verified_models()}
+
+    @app.get("/api/cached")
+    def api_cached():
+        return {"models": get_cached_models()}
+
+    @app.post("/api/delete_model")
+    def api_delete_model(req: DownloadRequest):  # same shape: just {model_id}
+        deleted = delete_cached_model(req.model_id)
+        if not deleted:
+            return JSONResponse({"error": "model not found in local cache"}, status_code=404)
+        return {"status": "deleted"}
 
     @app.get("/api/search")
     def api_search(q: str):

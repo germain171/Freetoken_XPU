@@ -126,6 +126,8 @@
 
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-2); flex: 0 0 auto; }
   .dot.ok { background: var(--good); box-shadow: 0 0 0 4px rgba(53,211,153,0.18); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px rgba(255,180,84,0.18); animation: pulse 1.4s ease-in-out infinite; }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 0 4px rgba(255,107,107,0.18); }
 
   .running-banner {
     display: none;
@@ -164,6 +166,9 @@
     border: 1px solid var(--glass-border);
   }
   .btn.ghost:hover { color: var(--text-0); border-color: var(--glass-border-strong); }
+  .btn.danger { background: rgba(255,107,107,0.14); color: var(--bad); border: 1px solid rgba(255,107,107,0.3); }
+  .btn.danger:hover { background: rgba(255,107,107,0.22); }
+  .model-actions { display: flex; gap: 8px; flex: 0 0 auto; }
 
   /* ---- progress panel ---- */
   .progress-panel { display: none; flex-direction: column; gap: 10px; }
@@ -271,10 +276,10 @@
 
   <section class="glass running-banner" id="runningBanner">
     <div class="running-info">
-      <span class="dot ok"></span>
+      <span class="dot" id="runningDot"></span>
       <div>
-        <div class="running-title">Currently running: <span id="runningModelId" class="mono"></span></div>
-        <div class="running-sub">A model is already loaded and serving.</div>
+        <div class="running-title" id="runningTitle">Currently running: <span id="runningModelId" class="mono"></span></div>
+        <div class="running-sub" id="runningSub">A model is already loaded and serving.</div>
       </div>
     </div>
     <div class="running-actions">
@@ -289,6 +294,7 @@
   "use strict";
   var API = ""; // same origin as this page (served by web/launcher.py)
   var verifiedMap = {}; // model id -> verified-models.json entry, loaded before rendering any list
+  var cachedMap = {}; // model id -> {path, size_gb}, for models already on disk
 
   var els = {
     hwName: document.getElementById("hwName"),
@@ -314,6 +320,9 @@
     searchResults: document.getElementById("searchResults"),
     runningBanner: document.getElementById("runningBanner"),
     runningModelId: document.getElementById("runningModelId"),
+    runningDot: document.getElementById("runningDot"),
+    runningTitle: document.getElementById("runningTitle"),
+    runningSub: document.getElementById("runningSub"),
     openChatBtn: document.getElementById("openChatBtn"),
     unloadBtn: document.getElementById("unloadBtn"),
   };
@@ -366,6 +375,16 @@
     }
   }
 
+  async function loadCached() {
+    try {
+      var res = await fetch(API + "/api/cached");
+      var data = await res.json();
+      cachedMap = data.models || {};
+    } catch (err) {
+      cachedMap = {};
+    }
+  }
+
   async function loadRecommendations() {
     try {
       var res = await fetch(API + "/api/recommendations");
@@ -383,7 +402,7 @@
   async function runSearch() {
     var q = els.searchInput.value.trim();
     if (!q) return;
-    await loadVerified(); // refresh in case a model was verified since page load
+    await Promise.all([loadVerified(), loadCached()]); // refresh in case state changed since page load
     els.searchResults.innerHTML = "";
     var note = document.createElement("div");
     note.className = "empty-note";
@@ -454,15 +473,34 @@
       }
       info.appendChild(size);
 
-      var btn = document.createElement("button");
-      btn.className = "btn";
-      btn.textContent = "Download & Chat";
-      btn.disabled = !verified && m.fit === "too_large";
-      btn.addEventListener("click", function () { startFlow(m); });
+      var cached = cachedMap[m.id];
+      var actions = document.createElement("div");
+      actions.className = "model-actions";
+
+      if (cached) {
+        var openBtn = document.createElement("button");
+        openBtn.className = "btn";
+        openBtn.textContent = "Open chat";
+        openBtn.addEventListener("click", function () { openCachedModel(m, cached); });
+        actions.appendChild(openBtn);
+
+        var delBtn = document.createElement("button");
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete model";
+        delBtn.addEventListener("click", function () { deleteModel(m); });
+        actions.appendChild(delBtn);
+      } else {
+        var btn = document.createElement("button");
+        btn.className = "btn";
+        btn.textContent = "Download & Chat";
+        btn.disabled = !verified && m.fit === "too_large";
+        btn.addEventListener("click", function () { startFlow(m); });
+        actions.appendChild(btn);
+      }
 
       card.appendChild(info);
-      card.appendChild(btn);
-      els.modelList.appendChild(card);
+      card.appendChild(actions);
+      target.appendChild(card);
     });
   }
 
@@ -567,6 +605,66 @@
     }
   }
 
+  async function openCachedModel(model, cached) {
+    els.hwSection.style.display = "none";
+    els.modelSection.style.display = "none";
+    els.searchSection.style.display = "none";
+    els.progressPanel.classList.add("open");
+    els.progressModelName.textContent = model.label;
+    els.logBox.textContent = "";
+    setStep(els.stepDownload, "done");
+    setStep(els.stepLaunch, "active");
+    setStep(els.stepReady, "");
+    els.dlProgress.classList.remove("visible");
+    els.cancelBtn.textContent = "Back to models";
+
+    try {
+      log("Model already downloaded: " + cached.path);
+      log("Starting ft serve…");
+      await fetch(API + "/api/launch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id, model_path: cached.path }),
+      });
+
+      setStep(els.stepLaunch, "done");
+      setStep(els.stepReady, "active");
+
+      var lastLogLen = 0;
+      while (true) {
+        await sleep(1000);
+        var ls = await fetch(API + "/api/launch/status").then(function (r) { return r.json(); });
+        var tail = ls.log_tail || [];
+        for (var i = lastLogLen; i < tail.length; i++) log(tail[i]);
+        lastLogLen = tail.length;
+        if (ls.status === "ready") break;
+        if (ls.status === "error") throw new Error("ft serve failed to start -- see log above");
+      }
+      setStep(els.stepReady, "done");
+      log("Ready. Opening chat…");
+      await sleep(500);
+      window.location.href = "chat.html";
+    } catch (err) {
+      log("ERROR: " + err.message);
+      var failing = els.stepReady.classList.contains("active") ? els.stepReady : els.stepLaunch;
+      setStep(failing, "error");
+    }
+  }
+
+  async function deleteModel(model) {
+    if (!window.confirm("Delete " + model.label + " from local disk? You'll need to re-download it to use it again.")) {
+      return;
+    }
+    try {
+      await fetch(API + "/api/delete_model", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id }),
+      });
+    } catch (err) { /* best-effort -- the refresh below reflects the true state either way */ }
+    await loadCached();
+    await loadRecommendations();
+    if (els.searchResults.children.length) runSearch();
+  }
+
   function showModelPicker() {
     els.progressPanel.classList.remove("open");
     els.dlProgress.classList.remove("visible");
@@ -590,6 +688,21 @@
       var ls = await fetch(API + "/api/launch/status").then(function (r) { return r.json(); });
       if (ls.status === "ready" && ls.model_id) {
         els.runningModelId.textContent = ls.model_id;
+        els.runningDot.className = "dot ok";
+        els.runningTitle.firstChild.textContent = "Currently running: ";
+        els.runningSub.textContent = "A model is already loaded and serving.";
+        els.runningBanner.classList.add("visible");
+      } else if ((ls.status === "loading" || ls.status === "launching") && ls.model_id) {
+        els.runningModelId.textContent = ls.model_id;
+        els.runningDot.className = "dot warn";
+        els.runningTitle.firstChild.textContent = "Starting: ";
+        els.runningSub.textContent = "Model is loading, not ready to chat yet.";
+        els.runningBanner.classList.add("visible");
+      } else if (ls.status === "error" && ls.model_id) {
+        els.runningModelId.textContent = ls.model_id;
+        els.runningDot.className = "dot bad";
+        els.runningTitle.firstChild.textContent = "Failed to start: ";
+        els.runningSub.textContent = "ft serve hit an error loading this model.";
         els.runningBanner.classList.add("visible");
       } else {
         els.runningBanner.classList.remove("visible");
@@ -621,8 +734,9 @@
   });
 
   loadHardware();
-  loadVerified().then(loadRecommendations);
+  Promise.all([loadVerified(), loadCached()]).then(loadRecommendations);
   checkRunning();
+  setInterval(checkRunning, 3000);
 })();
 </script>
 
