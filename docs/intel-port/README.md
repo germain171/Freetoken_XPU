@@ -853,3 +853,25 @@ Not yet exercised: shell mode (`ft shell`, uses the same uvicorn-on-a-thread
 path and should already benefit from fix 2 above, but untested), and `ft
 serve`'s multi-GPU/TP paths (out of scope per this port's single-GPU-first
 direction from the start).
+
+## Milestone 5 — DONE: a real chat GUI, talking to the model over the network
+
+`web/chat.html` -- a self-contained, dependency-free chat page (dark theme,
+frosted-glass panels) that speaks directly to `ft serve`'s OpenAI-compatible
+API: `/v1/models` for the connection/status chip, `/v1/chat/completions`
+with `stream: true`, parsed as SSE and rendered incrementally. No build
+step, no framework -- open it over any static file server (see
+`web/README.md`) and point it at a running `ft serve`.
+
+Tested for real against the Milestone 4 server (`Qwen2.5-0.5B-Instruct` on
+the Arc B60): connects, shows the served model id and context length,
+sends a message, and renders a real streamed response
+token-by-token in the browser. This is the first time this port has been
+driven through an actual GUI rather than curl or a Python script -- the
+same shape of interaction a real user (or the planned VS Code extension)
+would have.
+
+Nothing about this page is Intel/XPU-specific; it's a plain OpenAI-
+compatible client and would work identically against any `ft serve`
+instance on any backend. The value of building it here was having a real,
+usable way to talk to a model actually running on this port.
