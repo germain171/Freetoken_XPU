@@ -137,7 +137,7 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
     from huggingface_hub import HfApi
 
     api = HfApi()
-    hits = api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", direction=-1, limit=15)
+    hits = api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", limit=15)
     out = []
     for m in hits:
         out.append({
