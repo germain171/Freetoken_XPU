@@ -29,3 +29,12 @@ python benchmarks/bench_offload_cache_copy.py
 
 For host RAM vs PCIe bandwidth and the offload/hybrid backend pick, use `ft bench bw`
 instead — it writes the JSON profile the engine reads.
+
+**`bench_intel_xpu_generate.py`** — end-to-end prefill/decode throughput on the Intel
+XPU Triton fallback path (see `docs/intel-port/README.md`). No checkpoint needed: builds
+a synthetic dense Llama config (default TinyLlama-1.1B-shaped) and runs it with
+`--dummy-weight`, since only throughput is measured, not output correctness.
+
+```bash
+python benchmarks/bench_intel_xpu_generate.py
+```
