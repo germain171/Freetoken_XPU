@@ -21,6 +21,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait, gdc_launch_dependents
 
+from freetoken.kernel.backend import default_device_type, pdl_launch_kwargs
 from freetoken.utils.arch import is_sm90_supported
 
 SILU = 0
@@ -49,21 +50,37 @@ def _pdl_supported() -> bool:
 
 
 @triton.jit
-def _fast_tanh(x):
-    # PTX tanh.approx.f32 — single HW op, matches flashinfer math::tanh.
-    return tl.inline_asm_elementwise(
-        "tanh.approx.f32 $0, $1;", "=f,f", [x],
-        dtype=tl.float32, is_pure=True, pack=1,
-    )
+def _fast_tanh(x, USE_FAST_PTX: tl.constexpr):
+    if USE_FAST_PTX:
+        # PTX tanh.approx.f32 — single HW op, matches flashinfer math::tanh.
+        # NVIDIA-only machine code, no equivalent on other backends -- see
+        # kernel.backend.default_device_type()'s call site below.
+        return tl.inline_asm_elementwise(
+            "tanh.approx.f32 $0, $1;", "=f,f", [x],
+            dtype=tl.float32, is_pure=True, pack=1,
+        )
+    # Portable fallback: correctly-rounded, not the hardware approximation,
+    # so marginally slower on CUDA than the PTX path but not on backends
+    # where that path doesn't exist at all. Confirmed live on Intel XPU.
+    return libdevice.tanh(x)
 
 
 @triton.jit
-def _fast_ex2(x):
-    # PTX ex2.approx.f32 — matches __expf fast path used by flashinfer silu.
-    return tl.inline_asm_elementwise(
-        "ex2.approx.f32 $0, $1;", "=f,f", [x],
-        dtype=tl.float32, is_pure=True, pack=1,
-    )
+def _fast_exp(x, USE_FAST_PTX: tl.constexpr):
+    """exp(x), i.e. what the call sites actually want -- not exp2(x)."""
+    if USE_FAST_PTX:
+        # PTX ex2.approx.f32 of x*log2(e) — matches __expf fast path used by
+        # flashinfer silu. NVIDIA-only machine code; see _fast_tanh above.
+        return tl.inline_asm_elementwise(
+            "ex2.approx.f32 $0, $1;", "=f,f", [x * _LOG2E],
+            dtype=tl.float32, is_pure=True, pack=1,
+        )
+    # tl.exp2 is a portable core-Triton primitive (confirmed live on Intel
+    # XPU, and already used elsewhere in this codebase -- e.g.
+    # kernel/triton/causal_conv1d_triton.py), not a CUDA-specific call, so
+    # this needs no libdevice import; only the *precision tradeoff* (exact
+    # vs hardware-approximate) differs from the PTX path above.
+    return tl.exp2(x * _LOG2E)
 
 
 @triton.jit
@@ -75,6 +92,7 @@ def _act_and_mul_kernel(
     limit,
     ACT: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    USE_FAST_PTX: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     # One program handles a contiguous BLOCK_D chunk of one output row.
@@ -95,22 +113,22 @@ def _act_and_mul_kernel(
     if ENABLE_PDL:
         gdc_launch_dependents()
 
-    if ACT == 0:  # SILU: x / (1 + exp(-x)) via ex2.approx
-        act = gate / (1.0 + _fast_ex2(-gate * _LOG2E))
+    if ACT == 0:  # SILU: x / (1 + exp(-x))
+        act = gate / (1.0 + _fast_exp(-gate, USE_FAST_PTX))
         y = act * up
-    elif ACT == 2:  # GELU_TANH via tanh.approx
+    elif ACT == 2:  # GELU_TANH
         inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
-        act = 0.5 * gate * (1.0 + _fast_tanh(inner))
+        act = 0.5 * gate * (1.0 + _fast_tanh(inner, USE_FAST_PTX))
         y = act * up
     elif ACT == 3:  # SWIGLUOAI: clamped gate/up, sigmoid(alpha*gate), (up + 1) bias
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
-        act = gate / (1.0 + _fast_ex2(-gate * alpha * _LOG2E))
+        act = gate / (1.0 + _fast_exp(-gate * alpha, USE_FAST_PTX))
         y = act * (up + 1.0)
     elif ACT == 4:  # SWIGLU_CLAMP (GLM-5.3): swigluoai without the (up + 1) bias
         gate = tl.minimum(gate, limit)
         up = tl.minimum(tl.maximum(up, -limit), limit)
-        act = gate / (1.0 + _fast_ex2(-gate * alpha * _LOG2E))
+        act = gate / (1.0 + _fast_exp(-gate * alpha, USE_FAST_PTX))
         y = act * up
     else:  # GELU (erf)
         act = 0.5 * gate * (1.0 + libdevice.erf(gate * 0.7071067811865476))
@@ -126,7 +144,8 @@ def _act_and_mul(
     alpha: float = 0.0,
     limit: float = 0.0,
 ):
-    assert x.is_cuda and x.is_contiguous()
+    assert not x.is_cpu, "needs an accelerator, not a CPU tensor"
+    assert x.is_contiguous()
     d = x.shape[-1] // 2
     out_shape = x.shape[:-1] + (d,)
     if out is None:
@@ -136,13 +155,15 @@ def _act_and_mul(
     M = x2.shape[0]
     grid = lambda meta: (M, triton.cdiv(d, meta["BLOCK_D"]))
     pdl = _pdl_supported()
+    use_fast_ptx = default_device_type() == "cuda"
     # Fixed via H100 sweep (72-config grid; 512/w4/s3 within 11% everywhere,
     # 1024/w4/s2 best at rows>=4096).
     block_d = min(triton.next_power_of_2(d), 1024 if M >= 4096 else 512)
     num_stages = 2 if block_d == 1024 else 3
     _act_and_mul_kernel[grid](
-        o2, x2, d, alpha, limit, ACT=kind, ENABLE_PDL=pdl, launch_pdl=pdl,
+        o2, x2, d, alpha, limit, ACT=kind, ENABLE_PDL=pdl, USE_FAST_PTX=use_fast_ptx,
         BLOCK_D=block_d, num_warps=4, num_stages=num_stages,
+        **pdl_launch_kwargs(pdl),
     )
     return out
 
