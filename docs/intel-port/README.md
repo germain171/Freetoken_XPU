@@ -170,3 +170,55 @@ kernel code, since that answer determines whether this file is portable-
 with-effort or needs a real fallback design (e.g. drop the fused
 multi-CTA-per-row scheme for a one-CTA-per-row version on non-CUDA, at a
 real cost to throughput on wide vocabularies).
+
+### `moe_align_block_size.py` — blocked, and this one's more serious than it looked
+
+Looked like the cleanest candidate yet on inspection: no PDL, no
+cooperative launch, no raw PTX, no `is_cuda` assert anywhere, and its one
+`tl.debug_barrier()` is intra-CTA only (`_moe_align_small` launches with
+grid `(1,)` -- ordinary single-workgroup sync, nothing like `sampling.py`'s
+cross-CTA spin barrier). Wrote three real tests
+(`tests/kernels/test_moe_align_xpu.py`, covering both the small single-CTA
+path and the large four-kernel-pipeline path) expecting them to pass
+outright the way `causal_conv1d_triton.py` had.
+
+**All three failed, and not with a clean error — with silently wrong
+output**, which is a more concerning class of finding than anything else
+in this port so far:
+- Small path: `expert_ids` came back with the wrong per-block expert
+  assignment (`[0,0,0,0,0,0,...]` instead of the expected
+  `[0,0,1,1,2,2,...]`).
+- Large path: `num_tokens_post_pad` came back as exactly `0` -- the
+  four-kernel pipeline produced no output at all.
+
+Isolated the large-path failure to `_fill_and_count`, the *simplest*
+kernel in the whole file (no dynamic loops, no cooperative anything --
+just masked loads, `tl.histogram`, and a masked vector `tl.atomic_add`):
+calling it alone leaves `counts` completely empty (sum `0`, expected
+`5000`). Three follow-up isolation probes, saved in
+`moe_align_investigation/` alongside this file so the work doesn't need
+redoing:
+
+1. `tl.histogram()` alone on a small vector -- **correct**.
+2. A masked *vector* `tl.atomic_add` (not scalar) on a single CTA --
+   **correct**.
+3. ~20 CTAs concurrently `atomic_add`-ing into one shared buffer (the
+   exact multi-CTA-accumulation pattern `_fill_and_count` relies on) --
+   **correct**, exact expected sum.
+
+So every individual primitive `_fill_and_count` uses checks out fine in
+isolation, yet the real kernel -- which combines all three in one launch
+across ~20 CTAs -- produces nothing. The actual root cause is still
+unknown; the next step would be bisecting `_fill_and_count` itself
+piece-by-piece (or reproducing its exact structure in a fresh minimal
+kernel) rather than testing the primitives separately, which is a bigger
+investment than fit in this pass.
+
+**Why this matters more than `sampling.py`'s or `activation.py`'s
+blockers**: those are both "haven't tried yet, expect it to be hard"
+risk flags. This is a "looked clean, got tested, produced silently wrong
+answers on hardware" result -- for something running deep inside expert
+routing, a silent wrong answer is a correctness landmine, not a crash you'd
+notice immediately. Don't assume any other seemingly-clean file is safe
+without the same real-hardware verification this whole effort has been
+built around from Milestone 0 onward.
