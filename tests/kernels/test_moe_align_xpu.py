@@ -82,10 +82,6 @@ def _check_against_reference(topk_ids, block_size, num_experts, sorted_token_ids
         assert all(t == numel for t in region if t not in expected_set)
 
 
-@pytest.mark.xfail(
-    reason="_moe_align_small assigns the wrong per-block expert_ids on XPU; see docs/intel-port/README.md",
-    strict=True,
-)
 def test_moe_align_small_path_matches_reference_on_xpu() -> None:
     """numel <= 1024 -> the single fused-CTA kernel."""
     from freetoken.kernel.triton.moe_align import moe_align_block_size
@@ -93,6 +89,25 @@ def test_moe_align_small_path_matches_reference_on_xpu() -> None:
     torch.manual_seed(0)
     num_experts, block_size, numel = 8, 16, 200
     topk_ids = torch.randint(0, num_experts, (numel,), dtype=torch.int32, device="xpu")
+
+    sorted_token_ids, expert_ids, num_tokens_post_pad = moe_align_block_size(topk_ids, block_size, num_experts)
+    _check_against_reference(topk_ids, block_size, num_experts, sorted_token_ids, expert_ids, num_tokens_post_pad)
+
+
+def test_moe_align_small_path_handles_uneven_expert_load_on_xpu() -> None:
+    """Skewed routing on the small path -- some experts get zero tokens (nblk=0),
+    others differ from each other (unlike the uniform nblk=2-everywhere shape
+    above), exercising the ROUNDTRIP_NBLK fix against varied nblk values, not
+    just the one shape that found the bug."""
+    from freetoken.kernel.triton.moe_align import moe_align_block_size
+
+    torch.manual_seed(3)
+    num_experts, block_size, numel = 8, 16, 500
+    skewed = torch.cat([
+        torch.zeros(numel - 30, dtype=torch.int32),
+        torch.randint(1, 4, (30,), dtype=torch.int32),  # experts 4..7 stay empty
+    ])
+    topk_ids = skewed[torch.randperm(numel)].to("xpu")
 
     sorted_token_ids, expert_ids, num_tokens_post_pad = moe_align_block_size(topk_ids, block_size, num_experts)
     _check_against_reference(topk_ids, block_size, num_experts, sorted_token_ids, expert_ids, num_tokens_post_pad)
