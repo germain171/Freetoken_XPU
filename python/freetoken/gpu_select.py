@@ -3,10 +3,12 @@
 Three device-id namespaces, converted explicitly:
 - logical: position in the --gpu list == TP rank; each worker takes its own entry by rank and the id ends there.
 - physical: NVML / nvidia-smi order, carried as a GPU UUID (_assigned_physical); not affected by CUDA_VISIBLE_DEVICES.
-- visible: CUDA ordinal in this process (_assigned_visible), what torch.device("cuda", n) means.
+- visible: this process's ordinal on whichever device type it binds to (_assigned_visible), what torch.device(device_type, n) means.
 
-The parent resolves --gpu entries to full UUIDs via NVML (resolve_gpu_uuids) and fails fast on a typo.
-Each worker publishes its own entry (set_assigned_gpu / assign_gpu) and binds it when CUDA comes up (bind_assigned_gpu) by matching the UUID against CUDA's visible devices.
+The parent resolves --gpu entries to full UUIDs via NVML (resolve_gpu_uuids) and fails fast on a typo. --gpu by UUID is CUDA-only
+(NVML has no XPU equivalent); a process that publishes nothing instead picks its device type generically at bind time (see
+kernel.backend.default_device_type), so a single non-NVIDIA accelerator is usable without a --gpu flag.
+Each worker publishes its own entry (set_assigned_gpu / assign_gpu) and binds it when its device type comes up (bind_assigned_gpu) by matching the UUID against CUDA's visible devices.
 One process runs on one GPU. Binding is unconditional: a process that publishes nothing binds a default ordinal and records it, so assigned_visible_gpu() names that card in every case.
 No process mutates CUDA_VISIBLE_DEVICES, and the UUID match holds under any CUDA_DEVICE_ORDER.
 
@@ -239,23 +241,38 @@ def _visible_of_physical(uuid: str) -> int:
 
 
 def bind_assigned_gpu(default: int = 0):
-    """torch.cuda.set_device this process's GPU and return the device.
+    """Bind this process's GPU (set_device) and return the torch.device.
 
     ``default`` is a visible ordinal, used and recorded when nothing was published, so the process always knows which card it runs on.
-    A published UUID (or prefix) is matched against CUDA's own device list, so the result is right under any CUDA_DEVICE_ORDER.
+    A published UUID (or prefix) is matched against CUDA's own device list, so the result is right under any CUDA_DEVICE_ORDER -- this
+    path (--gpu by UUID) is CUDA-only: NVML has no XPU equivalent, so a published physical UUID always resolves against CUDA.
+    With nothing published, the device type itself is resolved generically (see kernel.backend.default_device_type), so a single
+    Intel-only machine picks XPU instead of failing here.
     """
     global _assigned_visible
     import torch
 
-    if _assigned_visible is None:
-        _assigned_visible = default if _assigned_physical is None else _visible_of_physical(_assigned_physical)
-    if not 0 <= _assigned_visible < torch.cuda.device_count():
+    from freetoken.kernel.backend import default_device_type
+
+    if _assigned_physical is not None:
+        device_type = "cuda"
+        if _assigned_visible is None:
+            _assigned_visible = _visible_of_physical(_assigned_physical)
+    else:
+        device_type = default_device_type()
+        if device_type is None:
+            raise RuntimeError("No CUDA or XPU device available.")
+        if _assigned_visible is None:
+            _assigned_visible = default
+
+    backend = getattr(torch, device_type)
+    if not 0 <= _assigned_visible < backend.device_count():
         raise RuntimeError(
-            f"cannot use CUDA device {_assigned_visible}: only {torch.cuda.device_count()} device(s) visible "
+            f"cannot use {device_type} device {_assigned_visible}: only {backend.device_count()} device(s) visible "
             f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r})"
         )
-    device = torch.device("cuda", _assigned_visible)
-    torch.cuda.set_device(device)
+    device = torch.device(device_type, _assigned_visible)
+    backend.set_device(device)
     return device
 
 

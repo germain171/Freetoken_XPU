@@ -38,6 +38,30 @@ def is_vllm_installed() -> bool:
     return _importable("vllm")
 
 
+# Checked in this order; first one whose probe returns True wins. An AMD ROCm
+# build of torch reports through torch.cuda too (HIP mirrors the CUDA API), so
+# it needs no entry of its own here.
+_DEVICE_TYPE_PROBES: "tuple[tuple[str, object], ...]" = (
+    ("cuda", lambda: torch.cuda.is_available()),
+    ("xpu", lambda: hasattr(torch, "xpu") and torch.xpu.is_available()),
+)
+
+
+@functools.cache
+def default_device_type() -> str | None:
+    """First available accelerator's torch device-type string ("cuda", "xpu", ...),
+    or None on a CPU-only machine. Add a vendor by appending its (name, probe) pair
+    to _DEVICE_TYPE_PROBES above -- callers that branch on this string, rather than
+    hardcoding "cuda", don't need to change."""
+    for device_type, probe in _DEVICE_TYPE_PROBES:
+        try:
+            if probe():
+                return device_type
+        except Exception:
+            continue
+    return None
+
+
 @functools.cache
 def device_capability() -> tuple[int, int]:
     """Compute capability of the current device as (major, minor); (0, 0) without CUDA."""
