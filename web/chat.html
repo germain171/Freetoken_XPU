@@ -357,6 +357,16 @@
     padding: 1px 5px;
     font-size: 10px;
   }
+  .tps-indicator {
+    color: var(--text-2);
+    font-size: 10px;
+    white-space: nowrap;
+    opacity: 0;
+    transition: opacity 0.3s ease;
+  }
+  .tps-indicator.visible { opacity: 1; }
+  .tps-indicator .tps-value { color: var(--text-1); }
+
   .settings-toggle {
     background: none; border: none; color: var(--text-2);
     font-size: 10.5px; cursor: pointer; padding: 2px 4px;
@@ -438,6 +448,7 @@
     </div>
     <div class="composer-footer">
       <span class="hint"><kbd>Enter</kbd> to send &nbsp;·&nbsp; <kbd>Shift+Enter</kbd> for a new line</span>
+      <span class="tps-indicator mono" id="tpsIndicator"></span>
       <button class="settings-toggle" id="settingsToggle">Server settings</button>
     </div>
     <div class="settings-panel" id="settingsPanel">
@@ -477,6 +488,7 @@
     settingsPanel: document.getElementById("settingsPanel"),
     baseUrlInput: document.getElementById("baseUrlInput"),
     reconnectBtn: document.getElementById("reconnectBtn"),
+    tpsIndicator: document.getElementById("tpsIndicator"),
   };
 
   els.baseUrlInput.value = state.baseUrl;
@@ -561,6 +573,26 @@
     } catch (err) {
       setStatus("bad", "offline");
       els.modelSub.textContent = "cannot reach " + state.baseUrl;
+    }
+  }
+
+  async function pollThroughput() {
+    try {
+      var res = await fetch(state.baseUrl.replace(/\/$/, "") + "/v1/stats");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var stats = await res.json();
+      var tp = stats && stats.throughput;
+      if (tp && (tp.decode_tps > 0 || tp.prefill_tps > 0)) {
+        els.tpsIndicator.innerHTML = 'decode <span class="tps-value">' + tp.decode_tps.toFixed(1) +
+          '</span> tok/s &nbsp;·&nbsp; prefill <span class="tps-value">' + tp.prefill_tps.toFixed(1) + '</span> tok/s';
+        els.tpsIndicator.classList.add("visible");
+      } else {
+        els.tpsIndicator.classList.remove("visible");
+      }
+    } catch (err) {
+      // /v1/stats may not exist on older servers, or the server may be briefly
+      // unreachable -- fail silently, this is a nice-to-have footer, not core.
+      els.tpsIndicator.classList.remove("visible");
     }
   }
 
@@ -667,6 +699,8 @@
   });
 
   checkHealth();
+  pollThroughput();
+  setInterval(pollThroughput, 2000);
   els.input.focus();
 })();
 </script>
