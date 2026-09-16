@@ -279,6 +279,17 @@ def bind_assigned_gpu(default: int = 0):
         )
     device = torch.device(device_type, _assigned_visible)
     backend.set_device(device)
+    if device_type == "xpu":
+        # Confirmed live on Intel Battlemage cards (Arc B-series, incl. this port's B60):
+        # a Level-Zero driver bug can make the XPU allocator die with a FATAL RuntimeError
+        # (UR_RESULT_ERROR_DEVICE_LOST / OUT_OF_DEVICE_MEMORY, sometimes reporting an
+        # "allocated" figure larger than the device's total capacity) instead of raising a
+        # normal, catchable torch.OutOfMemoryError -- crashing the whole process rather than
+        # letting anything handle it. A PyTorch/Intel maintainer's confirmed workaround
+        # (pytorch/pytorch#177714, intel/intel-extension-for-pytorch#851): call this once,
+        # early. It's already fixed driver-side for some Battlemage SKUs (not confirmed for
+        # all yet) -- safe to keep calling regardless, since it's a no-op once fixed upstream.
+        backend.set_per_process_memory_fraction(1.0)
     return device
 
 
