@@ -657,6 +657,28 @@ expert-offload prefetch streams, and vision-encoder weight streaming
 each is real, separate follow-up work, not silently broken by this
 milestone.
 
+### Test configuration (applies to every number in this section)
+
+**Hardware**: Intel Arc Pro B60 Graphics (24 GB VRAM, driver `32.0.101.8805`),
+AMD Ryzen 5 3600 (6-core), 48 GB DDR4 system RAM, Windows 11 Pro (build 26200).
+Single GPU, no multi-GPU/TP involved in any number below.
+
+**FreeToken side**: `torch==2.14.0+xpu`, `triton-xpu==3.8.0`, Python 3.11.9,
+this fork's `main` at the commit each number is attached to (see the git log
+around this file's history for the exact SHA). Triton attention backend
+(`attention_backend='triton'`), `cuda_graph_max_bs=0` (no graph capture on
+this backend yet), single request, `bs=1` decode.
+
+**llama.cpp side**: `llama-bench`/`llama-cli`, build `f3e8d149c` (version 9070),
+Vulkan backend (`ggml-vulkan.dll`, not a dedicated Intel SYCL backend --
+this machine's llama.cpp install only has RPC/Vulkan/CPU backends), `-ngl 999`
+(fully offloaded), same physical GPU as above via Vulkan1.
+
+Re-run either side with `benchmarks/bench_intel_xpu_generate.py` /
+`benchmarks/bench_intel_xpu_moe_generate.py` or `llama-bench -m <gguf> -ngl 999`
+to reproduce on different hardware -- the numbers below are only meaningful
+relative to this specific machine.
+
 ### First real throughput numbers
 
 Not a performance target or a comparison against any other hardware --
@@ -679,3 +701,84 @@ tuned for Arc-series hardware specifically (the fixed launch configs
 throughout this codebase, e.g. `moe_align.py`'s and `sampling.py`'s, were
 chosen from H100 sweeps). This number is a baseline for future tuning work
 to improve against, not a ceiling.
+
+### llama.cpp comparison point (real MoE model, different weights -- read the caveat)
+
+`llama-bench` (llama.cpp build `f3e8d149c`, Vulkan backend, `-ngl 999`) against
+the real **Qwen3-Coder-30B-A3B-Instruct** GGUF (Q4_K_M, 17.35 GiB, 128 experts,
+top-8, 48 layers) already present on this machine, on the same Arc B60:
+
+- **Prefill (pp512)**: 1343 tok/s
+- **Decode (tg128, bs=1)**: 93.4 tok/s
+
+This is **not** a fair apples-to-apples number against FreeToken's dense-model
+result above, for three separate reasons: different architecture (MoE vs
+dense), different weights (real trained Q4_K_M quantized weights vs random
+bf16), and different backend maturity (llama.cpp's Vulkan path is a mature,
+tuned production backend; this Intel port is Milestone 3 of a from-scratch
+effort). It's recorded here as a real, reproducible reference point on this
+exact GPU, not a verdict. A true comparison needs FreeToken running the
+*same* model at the *same* quantization, which needs either GGUF loading
+support for this architecture (not yet in FreeToken, see the TODO list
+below) or a real bf16/fp8 checkpoint of a comparable MoE model.
+
+FreeToken's own MoE correctness path was checked separately (not against
+this specific model) -- see the TODO list for why a like-for-like MoE
+throughput number isn't in this table yet.
+
+## TODO
+
+- **Review [FlashML-org/FreeToken#79](https://github.com/FlashML-org/FreeToken/issues/79)
+  (the 2026 Roadmap) against this port's direction.** As of this write-up, Intel/XPU
+  isn't listed anywhere in the roadmap's "Hardware Support" section (only macOS/Metal,
+  AMD/ROCm, and DGX Spark are). Worth noting from the issue's own comment thread: several
+  commenters (for AMD hardware) explicitly prefer a Vulkan compute backend over a
+  vendor-specific one (ROCm), citing broader hardware support and, on Windows, better
+  measured performance than the vendor stack -- the same tradeoff this port's Triton-first
+  approach sidesteps differently (portable Triton kernels + a device-generic dispatch seam,
+  rather than a single cross-vendor compute API). One contributor
+  ([dbourdea](https://github.com/dbourdea/freetoken-amd-strix-halo-paper)) has already done
+  an independent AMD Strix Halo port outside the main repo, which is a useful precedent for
+  how this Intel work could eventually be proposed, if it ever leaves private-fork status
+  (per `AGENTS.md`: roadmap items are discussed with maintainers before implementation --
+  nothing here has been proposed upstream yet).
+- **A full `LLM()`/`Engine()` boot of a Qwen3-MoE config drove system RAM (not just VRAM)
+  to its physical limit three separate times in one session** -- twice at a config close to
+  the real Qwen3-Coder-30B-A3B-Instruct shape (`hidden_size=2048`, scaled down only in layer/
+  expert count), once even at a trivially small one (`hidden_size=256`, 2 layers, 8 experts,
+  top-4 -- a ~155 MB model). Each time the process was killed before an actual OOM crashed
+  the machine.
+
+  **What's been ruled out, step by step, each verified directly and safely on real hardware
+  for the exact small config that still failed end-to-end:**
+  - `create_model()` under `torch.device("meta")` (the real engine's actual construction
+    path, not an approximation): state_dict shapes and total size come back exactly
+    correct -- 83,302,144 elements, ~155 MB at bf16, every expert/attention/embedding
+    tensor the right shape.
+  - `_make_dummy_weight_state_dict(model_state, device=xpu)`: allocates exactly 158.88 MB
+    on the real device, confirmed via `torch.xpu.mem_get_info()` before/after.
+  - `model.load_state_dict(...)`: completes with no additional memory movement.
+
+  Every individual step of the real boot sequence is correct and safe in isolation. The
+  instability only ever appeared during a *full* `LLM(...)` boot, and specifically when
+  launched again shortly after a previous run had been force-killed -- consistent with the
+  Intel/Level-Zero driver stack on Windows not having fully released a killed process's GPU
+  context before the next process starts, rather than a specific line of FreeToken/Triton
+  code being wrong. This is a real, reproducible operational hazard worth documenting even
+  without a pinpointed root cause: **avoid rapidly relaunching engine-boot processes on this
+  backend after force-killing one; give the driver time to settle (or reboot) first.** Follow-up:
+  reproduce from a freshly-booted machine (no prior killed GPU processes in the session) to
+  confirm whether a clean-start full boot is actually stable, since every isolated piece of
+  the pipeline already is.
+- **The offload/hybrid/cpu MoE strategies are entirely untested on XPU.** Everything in
+  this port so far uses `moe_strategy="fused"` (GPU-resident experts) deliberately -- the
+  `auto` default resolves a MoE model to the offload family, which likely carries its own
+  CUDA-only assumptions (pinned host memory, `flashlib`'s CUDA-oriented kernels used by
+  `moe/offload_cache.py`) that haven't been investigated at all yet. A real Qwen3-Coder-30B-A3B-scale
+  throughput comparison against llama.cpp's number above would need this working, since the
+  full model's expert weights (~58 GB at bf16) don't fit resident on one Arc B60.
+- **GGUF loading for arbitrary architectures** is itself an open upstream roadmap item
+  (issue #79, under Quantization: "GGUF: support GGUF checkpoints and their quantization
+  types across model architectures" -- unchecked). If/when that lands, it would let this
+  port run the *exact* same Qwen3-Coder-30B-A3B-Instruct Q4_K_M weights llama.cpp used
+  above, making a genuine apples-to-apples throughput comparison possible.
