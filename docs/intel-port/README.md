@@ -439,18 +439,59 @@ mirroring `moe/fused.py`'s `fused_experts_impl` cache shape/stride
 convention exactly rather than a simplified stand-in. Tests:
 `tests/kernels/test_fused_moe_xpu.py`.
 
+### `sampling.py` — DONE, zero source changes to `_topk_fused`/`_topp_fused`
+
+The real risk surface, not just `softmax()`: `_topk_fused`/`_topp_fused` are
+cooperative-grid, multi-CTA kernels doing a per-row spin barrier
+(`_row_barrier`, `tl.atomic_add` as both counter and load), four rounds of
+bit-bracketing via `tl.histogram` scattered into a shared per-row histogram
+with `tl.atomic_add` (`_bits_round`), and a `cache_modifier=".cg"` load on
+the reduction (`tl.load(hist_ptr + jj, cache_modifier=".cg")`). Three
+things were worth checking directly rather than assuming safe by analogy:
+
+1. `launch_cooperative_grid=True` on *this* kernel shape specifically.
+   Milestone 0 proved cooperative launch doesn't deadlock in general, on a
+   toy vector-add kernel -- not that an ~80-register, four-barrier kernel
+   like this one schedules co-resident CTAs correctly. It does: both G == 1
+   (single CTA, no barrier at all) and G > 1 (genuine multi-CTA cooperative
+   launch, forced via a large enough vocab size against this GPU's subslice
+   count) were tested explicitly, not just the easy G == 1 case.
+2. `cache_modifier=".cg"` on `tl.load`. Confirmed via Intel's own repo
+   (`intel/intel-xpu-backend-for-triton#6715`, `#7948`) that `.cg` is a
+   supported, even bandwidth-beneficial, cache hint on Intel hardware --
+   but that issue talks about PVC (Max 1100), a different SKU than the Arc
+   B60 this repo targets, so the real run mattered, not just the tracker.
+3. `tl.histogram`-adjacent code in the same file family where
+   `moe_align.py` had a real, silent-wrong-output bug (a histogram-derived
+   mask on `tl.atomic_add` zeroed the result). `_bits_round`'s
+   `tl.atomic_add(hist_ptr + jj, acc)` takes no `mask` argument at all --
+   structurally different from the known-bad pattern -- but "structurally
+   different" is a reason to test, not a substitute for it.
+
+All three came back clean. Verified on real hardware, across both G == 1
+and G > 1 grid shapes: `top_k_renorm_probs`/`top_p_renorm_probs` (exact
+match against a from-scratch reference, including the renormalize-back-to-1
+check, not just a masked comparison), `top_k_sampling_from_probs`/
+`top_p_sampling_from_probs`/`top_k_top_p_sampling_from_probs` (the
+inverse-CDF draw is randomized by design, so these check the structural
+guarantee -- the drawn token's probability clears the exact kept-set
+threshold -- and determinism under a fixed seed, per this file's own
+documented contract, rather than an exact-index match), and the
+`force_single=True` fallback path directly (the cooperative-launch-failed
+retry in `_exact_launch`, exercised on purpose since triggering the real
+`RuntimeError` isn't reproducible on demand). Tests:
+`tests/kernels/test_sampling_xpu.py`.
+
 ## Milestone 2 target list: complete
 
 All nine originally-listed kernel files have real, hardware-verified
-answers now: seven fully ported/confirmed working (`norm.py`, `rope.py`,
+answers now: eight fully ported/confirmed working (`norm.py`, `rope.py`,
 `causal_conv1d_triton.py`, `attention.py`'s primary paths, `moe_router.py`,
-`fused_moe.py`, and `activation.py` -- the one file needing a genuine
-numerics rewrite, not just a guard/kwarg fix), one file with its main
-path genuinely fixed after finding a real Triton/Intel bug
-(`moe_align.py`'s large path -- `_moe_align_small` remains open, tracked),
-and one file whose biggest risk got cleared but whose actual
-compute-heavy kernels remain untested (`sampling.py`'s `softmax()` works;
-`_topk_fused`/`_topp_fused` do not, yet). The precise remaining scope,
-with nothing vague about it: `sampling.py`'s `_topk_fused`/`_topp_fused`,
+`fused_moe.py`, `activation.py` -- the one file needing a genuine numerics
+rewrite, not just a guard/kwarg fix -- and `sampling.py`, whose cooperative
+multi-CTA fused kernels were the last real unknown in the whole list) and
+one file with its main path genuinely fixed after finding a real
+Triton/Intel bug (`moe_align.py`'s large path -- `_moe_align_small` remains
+open, tracked). The precise remaining scope, with nothing vague about it:
 `moe_align.py`'s `_moe_align_small`, and two narrower `attention.py` gaps
 (`k_extend`/`v_extend` split kernel, `block_ends`).
