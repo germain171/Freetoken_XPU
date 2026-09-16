@@ -30,8 +30,43 @@ Verified: a hand-written `tl.jit` vector-add kernel, compiled and executed
 via the Intel XPU driver, matched native PyTorch elementwise-add exactly
 (max diff `0.0`) on real hardware.
 
-## Next: Milestone 1
+Now a real, permanent regression check, not just this write-up:
+`tests/test_intel_xpu_triton_smoke.py` (skips itself on a non-XPU machine).
+If a future torch/triton/driver update ever breaks this again, that test
+fails immediately instead of the breakage surfacing as a confusing error
+three milestones later.
 
-Generalize `kernel/backend.py`'s `device_capability()` — it currently
-hardcodes `torch.cuda.is_available()` and returns `(0, 0)` for anything
-else, which would treat a real, working XPU device as "no accelerator."
+## Milestone 1 — DONE: single-GPU device binding is no longer CUDA-only
+
+Investigated further than first planned: `kernel/backend.py`'s
+`device_capability()` turned out *not* to need changing — its only real
+callers (`layers/quantization/linear/fp8_tensor.py`,
+`layers/quantization/moe/nvfp4.py`) gate CUDA-*generation*-specific
+features (native FP8 tensor cores, NVFP4's Ampere-through-Hopper range),
+which are genuinely inapplicable on Intel hardware. Returning `(0, 0)` for
+XPU there is correct, not a bug.
+
+The actual root was `gpu_select.py`'s `bind_assigned_gpu()`, called from
+`engine/engine.py:309` as one of the first things the engine does — it
+unconditionally used `torch.device("cuda", ...)` and `torch.cuda.*`.
+Scoped to the single-GPU case only (no `--gpu` flag): the multi-GPU /
+NVML-UUID resolution path (`resolve_gpu_uuids`, `_visible_of_physical`)
+stays CUDA-only on purpose, since NVML has no XPU equivalent — that's a
+separate, later piece of work, not silently broken.
+
+Added `kernel/backend.py::default_device_type()` — an ordered, extensible
+probe list (`cuda` then `xpu`; AMD ROCm needs no entry of its own, since a
+ROCm build of torch already reports through `torch.cuda`). `bind_assigned_gpu()`'s
+no-`--gpu`-published path now resolves through this instead of hardcoding
+`"cuda"`. Tests: `tests/kernels/test_backend.py`,
+`tests/test_gpu_select.py`.
+
+## Next: Milestone 2
+
+Port the format-agnostic Triton kernels (`activation.py`, `norm.py`,
+`rope.py`, `sampling.py`, `causal_conv1d_triton.py`, `attention.py`,
+`moe_router.py`, `moe_align.py`, `fused_moe.py` in BF16/FP16 mode) — none
+of these depend on an NVIDIA-only number format. Explicitly deferred,
+likely permanently: `nvfp4_*.py` / `mxfp4_moe.py` implement NVIDIA-specific
+4-bit float formats tied to Blackwell hardware features the Arc B60
+(Battlemage/Xe2) doesn't have.
