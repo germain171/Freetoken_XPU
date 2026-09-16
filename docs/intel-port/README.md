@@ -109,7 +109,26 @@ approximations, if any turn out to exist) — real numerics work, not a
 search-and-replace. Picking this up after clearing the rest of the target
 list.
 
+### `rope.py` — DONE
+
+The clean case, for once: no PDL scaffolding, no raw PTX, no libdevice —
+just `tl.load`/`tl.store` and plain arithmetic in both the single-axis and
+3-axis (mrope) kernels. The only blocker was `assert query.is_cuda and
+key.is_cuda and positions.is_cuda` in both public functions, with nothing
+CUDA-specific behind it. Relaxed to `not (x.is_cpu ...)` -- confirmed
+tensors expose `.is_xpu` too, but the CPU-exclusion form needs no update
+if a third accelerator type shows up later.
+
+Verified on real XPU hardware: both `is_neox` layouts (split-half vs
+interleaved-pairs) against a hand-written reference, and the mrope kernel
+cross-checked against this same file's own `apply_mrope_torch_fallback`
+rather than a second hand-written reference. All passed on the first
+attempt -- no new kernel bug this time, just the guard. Tests:
+`tests/kernels/test_rope_xpu.py`.
+
 ### Next up
 
-`rope.py` or `sampling.py` — same "check for raw PTX / CUDA-only imports
-first, don't assume format-agnostic means portable" process as `norm.py`.
+`sampling.py` or `causal_conv1d_triton.py` — same process: check for raw
+PTX / CUDA-only imports first, don't assume "format-agnostic" means
+"portable" (`activation.py` and the `launch_pdl` bug both looked fine
+until actually checked).
