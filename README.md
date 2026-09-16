@@ -22,7 +22,9 @@
 > [Claude Code](https://claude.com/claude-code) (model: Claude Sonnet 5), directed by
 > the repo owner. See `docs/intel-port/README.md` for the full attribution note.
 >
-> Progress notes: [docs/intel-port/](docs/intel-port/README.md).
+> **New here?** [GETTING_STARTED.md](GETTING_STARTED.md) has this fork's actual
+> install/run instructions (including the web chat app). Progress notes:
+> [docs/intel-port/](docs/intel-port/README.md).
 
 
 Unlock datacenter-class intelligence on the hardware you already own — Run 290B+ frontier MoE models locally on your gaming PC at blistering interactive speeds.
