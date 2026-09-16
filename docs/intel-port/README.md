@@ -208,20 +208,60 @@ redoing:
 
 So every individual primitive `_fill_and_count` uses checks out fine in
 isolation, yet the real kernel -- which combines all three in one launch
-across ~20 CTAs -- produces nothing. The actual root cause is still
-unknown; the next step would be bisecting `_fill_and_count` itself
-piece-by-piece (or reproducing its exact structure in a fresh minimal
-kernel) rather than testing the primitives separately, which is a bigger
-investment than fit in this pass.
+across ~20 CTAs -- produces nothing. Bisected `_fill_and_count` itself
+piece-by-piece from there (probes 4-6 in `moe_align_investigation/`) rather
+than testing primitives separately, and found the exact root cause:
+
+**`tl.atomic_add(ptr, h, mask=h > 0)`, where `h = tl.histogram(...)`, silently
+zeros the entire result** -- specifically when the mask is built *from the
+histogram's own output*. An unmasked `tl.atomic_add(ptr, h)` of the same `h`
+works fine; masking with an unrelated self-referential value (`h = le + 1;
+mask = h > 0`) also works fine. It's specific to a histogram-derived
+predicate feeding an atomic op. `(h > 0)` is a pure zero-add-skip
+optimization (adding 0 is a correctness-neutral no-op) -- **fixed** by
+gating that clause to CUDA only via a new `SKIP_ZERO_BINS: tl.constexpr`,
+resolved once in Python via `kernel.backend.default_device_type() ==
+"cuda"`, not computed inside the kernel (a `@triton.jit` body can't call
+arbitrary Python device-detection code). `moe_align_block_size`'s large
+path (`_fill_and_count` -> `_cumsum_experts` -> `_fill_expert_ids` ->
+`_scatter`) is now verified correct on real hardware.
+
+Checked upstream before settling on this: the closest known issue is
+[triton-lang/triton#7402](https://github.com/triton-lang/triton/issues/7402)
+("`tl.atomic_add` is not correct across threads"), fixed in Triton 3.5.0 --
+a maintainer's diagnosis that a masked atomic's result gets broadcast to
+lanes that never participated, producing undefined values. Similar *shape*
+of bug (partial-participation atomics + broadcast/masking gone wrong), but
+their repro was about the atomic's *return value*; ours is about a mask
+built from a prior op's *result*. We're on Triton 3.8.0 (after that fix)
+and still hit this, which points at Intel's separate out-of-tree backend
+(SPIR-V, not PTX) either not inheriting that fix or having a sibling bug
+in the same area. Worth filing upstream against
+[intel/intel-xpu-backend-for-triton](https://github.com/intel/intel-xpu-backend-for-triton)
+with `probe_4_histogram_result_as_atomic_mask.py` as the repro.
+
+**`_moe_align_small` (the small/single-CTA path) is still broken, separately.**
+Wrong per-block `expert_ids` assignment. Ruled out individually: the
+histogram itself, the mask-derived-atomic_add bug above (this path doesn't
+even use atomic_add for the count/cumsum section), the full
+histogram-through-cumsum chain that produces `nblk`/`excl_blk`, and the
+dynamic `tl.range(0, tl.max(nblk, 0))` loop that writes `expert_ids` --
+all four check out correct in isolation (probes 4, and two more not
+separately saved: histogram->cumsum chain, and the dynamic-range loop
+alone). Whatever's wrong only shows up when the full kernel runs together.
+Left as `xfail(strict=True)` on just this one test now (the other two in
+`test_moe_align_xpu.py` pass).
 
 **Why this matters more than `sampling.py`'s or `activation.py`'s
 blockers**: those are both "haven't tried yet, expect it to be hard"
-risk flags. This is a "looked clean, got tested, produced silently wrong
+risk flags. This was a "looked clean, got tested, produced silently wrong
 answers on hardware" result -- for something running deep inside expert
 routing, a silent wrong answer is a correctness landmine, not a crash you'd
 notice immediately. Don't assume any other seemingly-clean file is safe
 without the same real-hardware verification this whole effort has been
-built around from Milestone 0 onward.
+built around from Milestone 0 onward. It paid off directly here: real
+testing found a real, fixable, upstream-reportable Triton bug, not just a
+FreeToken portability gap.
 
 ### `attention.py` — partially done: `paged_attention` verified, two siblings still untested
 
