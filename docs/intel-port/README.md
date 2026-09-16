@@ -126,9 +126,47 @@ rather than a second hand-written reference. All passed on the first
 attempt -- no new kernel bug this time, just the guard. Tests:
 `tests/kernels/test_rope_xpu.py`.
 
-### Next up
+### `causal_conv1d_triton.py` — DONE, zero source changes
 
-`sampling.py` or `causal_conv1d_triton.py` — same process: check for raw
-PTX / CUDA-only imports first, don't assume "format-agnostic" means
-"portable" (`activation.py` and the `launch_pdl` bug both looked fine
-until actually checked).
+The cleanest file yet: no PDL, no cooperative-grid launch, no raw PTX (its
+`tl.exp2` call is a portable Triton builtin the compiler lowers per-backend
+-- the file's own comment about it hitting CUDA's native `ex2.approx` SFU
+op describes what CUDA's backend does with it, not something the code
+requires), no CUDA-only imports, no `is_cuda` asserts anywhere. Verified
+on real XPU hardware against hand-written references: varlen/prefill with
+cold (zero) left-context, varlen continuing from a real non-zero
+`conv_states` initial state (the trickier read/write path), and single-token
+decode including the conv_state shift-and-append. All three passed
+unmodified on the first attempt. Tests: `tests/kernels/test_causal_conv1d_xpu.py`.
+
+### `sampling.py` — not started, flagged as substantially harder
+
+Read through it before starting and it's a different tier of risk than
+anything ported so far, worth deciding on deliberately rather than
+discovering mid-port:
+
+- `torch.cuda.get_device_properties(device).multi_processor_count` in
+  `_num_sm()` -- CUDA-specific property; unclear what (if anything) is the
+  right XPU equivalent field.
+- `torch.cuda.is_current_stream_capturing()` in `_gen_u()` -- CUDA-graph
+  capture check, no obvious XPU analog.
+- A `.cg` PTX cache-modifier hint passed to `tl.load` (`cache_modifier=".cg"`)
+  -- unclear whether Intel's backend understands or just ignores it.
+- **`launch_cooperative_grid=G > 1`** -- same *category* of bug as
+  `launch_pdl` (a special-cased CUDA launcher kwarg), but higher stakes:
+  this one gates genuine cross-CTA synchronization (`_row_barrier`'s atomic
+  spin-wait, used by the fused top-k/top-p kernels). Getting the kwarg
+  accepted wouldn't be enough on its own -- true cooperative-launch
+  guarantees (all CTAs of a grid genuinely co-resident and schedulable
+  together) are a real hardware/driver capability question, not just a
+  naming mismatch. If Intel's backend can't actually guarantee that, the
+  spin-barrier can deadlock instead of just running slow or erroring
+  cleanly -- a correctness/hang risk, not merely a portability gap.
+
+Recommend treating this one like `activation.py`: don't force it next.
+Worth its own focused investigation into whether Triton's Intel backend
+supports genuine cooperative grid launches at all before writing any
+kernel code, since that answer determines whether this file is portable-
+with-effort or needs a real fallback design (e.g. drop the fused
+multi-CTA-per-row scheme for a one-CTA-per-row version on non-CUDA, at a
+real cost to throughput on wide vocabularies).
