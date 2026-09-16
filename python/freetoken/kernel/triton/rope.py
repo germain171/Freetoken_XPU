@@ -102,7 +102,7 @@ def apply_rope_with_cos_sin_cache_inplace(
     """Drop-in for the vendored op; rotates query/key in place."""
     if str(cos_sin_cache.dtype) != "torch.float32":
         raise ValueError("cos_sin_cache should be float32")
-    assert query.is_cuda and key.is_cuda and positions.is_cuda
+    assert not (query.is_cpu or key.is_cpu or positions.is_cpu), "needs an accelerator, not CPU tensors"
     assert cos_sin_cache.is_contiguous()
 
     nnz = query.shape[0]
@@ -209,7 +209,7 @@ def apply_mrope_with_cos_sin_cache_inplace(
     if str(cos_sin_cache.dtype) != "torch.float32":
         raise ValueError("cos_sin_cache should be float32")
     assert positions.dim() == 2 and positions.shape[0] == 3
-    assert query.is_cuda and key.is_cuda and positions.is_cuda
+    assert not (query.is_cpu or key.is_cpu or positions.is_cpu), "needs an accelerator, not CPU tensors"
     assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
 
     nnz = query.shape[0]
