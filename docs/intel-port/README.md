@@ -380,3 +380,77 @@ multimodal-span-attention feature on either kernel. Both got the same
 `is_cuda` -> `is_cpu` guard fix, both are unverified. `attention.py`'s
 primary paths are now genuinely done; these two narrower features are the
 honest remaining gap, not a "should be fine."
+
+### `moe_router.py` — DONE, zero source changes
+
+Clean on inspection: softmax via portable `tl.exp`, iterative top-k via
+`tl.max`/`tl.min`/`tl.where`, `tl.static_range(K)` (compile-time bound,
+`K` is `topk`, a real `tl.constexpr`). No raw PTX, no atomics, no
+`tl.histogram`, no cooperative launch. No `is_cuda`/`is_cpu` assert
+anywhere in the file either -- not a gap, just no explicit guard.
+
+`launch_pdl` here is (like `hc.py`/`moe_shared_gate.py`, unlike
+`norm.py`/`activation.py`) a genuine declared `tl.constexpr` kernel
+parameter gating `tl.extra.cuda.gdc_wait()`/`gdc_launch_dependents()` --
+referenced via an attribute path rather than a top-level import this
+time, and never actually `True` on XPU (`is_sm90_supported()` correctly
+returns `False` off CUDA). Worth confirming rather than assuming safe by
+analogy to `norm.py`'s different reference style -- it is: Triton's
+constexpr dead-code elimination means the untaken branch is never touched.
+
+Verified on real hardware: multiple top-k sizes, renormalize on/off, a
+genuine token-limit mask, and -- deliberately, not just random data where
+ties are vanishingly unlikely -- rows with real tied logits, to exercise
+the "lowest expert id wins" rule specifically. All matched a reference
+that resolves ties the same way (not just trusting `torch.topk`'s
+unspecified tie-breaking to agree). Tests:
+`tests/kernels/test_moe_router_xpu.py`.
+
+### `fused_moe.py` — DONE, zero source changes
+
+The cleanest file in the entire target list: the *only* hit for every
+known red flag checked across this whole port (PDL, `launch_pdl`,
+cooperative launch, raw PTX, `tl.histogram`, `cache_modifier`, CUDA-only
+`torch.*` calls) was a single `tl.dot` call, already confirmed correct
+via DPAS in `test_decode_paged_attention_xpu.py`. No `is_cuda` assert
+anywhere in the call path exercised here (`kernel/moe_impl.py`'s Python
+wrappers around this file's kernels).
+
+Notable: `moe_align_block_size_triton` (`kernel/moe_impl.py`, backed by
+this file's five `moe_align_block_size_*_kernel`s) is a **completely
+different algorithm** from `kernel/triton/moe_align.py`'s
+`moe_align_block_size` -- the one with the real, upstream-reportable
+`tl.histogram`+`atomic_add` bug. This one is atomics-free by construction:
+each grid program owns a private row of a per-pid-per-expert counts
+table, so there's no shared-write race to begin with, with a serial
+prefix-sum stage instead of a histogram. Tested it in its own right rather
+than assuming either "this project's other MoE-align kernel is broken, so
+this one probably is too" or "this one is clean on inspection, so it's
+probably fine" -- both would have been guessing.
+
+Verified on real hardware: the atomics-free `moe_align_block_size_triton`
+against the same reference-checking approach as `moe_align.py`'s tests,
+`moe_sum_reduce_triton` (the final top-k-axis reduction) against a plain
+`.sum(dim=1)`, and `fused_moe_kernel_triton` (the actual per-expert GEMM)
+end-to-end with real `moe_align_block_size_triton` output feeding it --
+top-1 (the simple case) and top-2 with routed-weight scaling (exercising
+the `// top_k` token-index mapping and the weight multiplication both),
+mirroring `moe/fused.py`'s `fused_experts_impl` cache shape/stride
+convention exactly rather than a simplified stand-in. Tests:
+`tests/kernels/test_fused_moe_xpu.py`.
+
+## Milestone 2 target list: complete
+
+All nine originally-listed kernel files have real, hardware-verified
+answers now: seven fully ported/confirmed working (`norm.py`, `rope.py`,
+`causal_conv1d_triton.py`, `attention.py`'s primary paths, `moe_router.py`,
+`fused_moe.py`, and `activation.py` -- the one file needing a genuine
+numerics rewrite, not just a guard/kwarg fix), one file with its main
+path genuinely fixed after finding a real Triton/Intel bug
+(`moe_align.py`'s large path -- `_moe_align_small` remains open, tracked),
+and one file whose biggest risk got cleared but whose actual
+compute-heavy kernels remain untested (`sampling.py`'s `softmax()` works;
+`_topk_fused`/`_topp_fused` do not, yet). The precise remaining scope,
+with nothing vague about it: `sampling.py`'s `_topk_fused`/`_topp_fused`,
+`moe_align.py`'s `_moe_align_small`, and two narrower `attention.py` gaps
+(`k_extend`/`v_extend` split kernel, `block_ends`).
