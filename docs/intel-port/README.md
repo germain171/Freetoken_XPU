@@ -656,3 +656,26 @@ expert-offload prefetch streams, and vision-encoder weight streaming
 (`models/weight_stream.py`) all still assume CUDA and were not touched --
 each is real, separate follow-up work, not silently broken by this
 milestone.
+
+### First real throughput numbers
+
+Not a performance target or a comparison against any other hardware --
+just the first honest measurement that the whole stack runs at a
+reasonable speed, not just correctly. `benchmarks/bench_intel_xpu_generate.py`
+(new; see `benchmarks/README.md`), a synthetic TinyLlama-1.1B-shaped dense
+config (`hidden_size=2048`, 22 layers, GQA 32/4 heads, `head_dim=64`) with
+`--dummy-weight` (only throughput is measured here, not output correctness
+-- that's what `tests/kernels/*_xpu.py` check, against real references),
+`cuda_graph_max_bs=0` (no CUDA graph capture on this backend yet, see
+above), on the Arc B60:
+
+- **Prefill**: 1024 tokens in 82.6 ms -> ~12,400 tok/s
+- **Decode (bs=1)**: steady-state ~40 tok/s
+
+Both numbers have real headroom left on the table -- no CUDA-graph-equivalent
+capture on this backend yet (each decode step pays full Python/launch
+overhead), and none of the Triton kernel configs in this port have been
+tuned for Arc-series hardware specifically (the fixed launch configs
+throughout this codebase, e.g. `moe_align.py`'s and `sampling.py`'s, were
+chosen from H100 sweeps). This number is a baseline for future tuning work
+to improve against, not a ceiling.
