@@ -393,14 +393,33 @@ matched the reference. This path is also what actually exercises
 `_select_extend_tile`/`_optin_smem_bytes` (the shared-memory-budget fix
 above) for real. Tests: `tests/kernels/test_extend_paged_attention_xpu.py`.
 
-**Still not covered, and worth being honest about rather than assuming
-fine by extension**: the `k_extend`/`v_extend` split-kernel variant of
-`extend_paged_attention` (`_extend_attention_split_kernel`, used when new
-K/V haven't been written into the paged cache yet) and the `block_ends`
-multimodal-span-attention feature on either kernel. Both got the same
-`is_cuda` -> `is_cpu` guard fix, both are unverified. `attention.py`'s
-primary paths are now genuinely done; these two narrower features are the
-honest remaining gap, not a "should be fine."
+**Update: both narrower features now verified too, on real hardware --
+`attention.py` is entirely done.**
+
+`k_extend`/`v_extend` split kernel (`_extend_attention_split_kernel`, used
+when the new tokens' K/V haven't been written into the paged cache yet --
+a genuinely different code shape: two separate attention loops, one over
+the cached prefix via `kv_indices`, one over the new tokens read directly
+from `k_extend`/`v_extend` by absolute token position). Tested by deriving
+both calling conventions from the *same* underlying random data (the
+primary path's "already cached" inputs, sliced at `prefix_len`), so the two
+kernels' outputs are checked against the identical reference rather than
+two independently-built ones. Covers the realistic nonzero-prefix case,
+`prefix_len == 0` (the first loop runs zero iterations -- worth checking
+that degrades cleanly, not just assuming it), and sliding window. All
+matched exactly.
+
+`block_ends` (multimodal-span forward-attention: a token inside a vision/
+video span also attends forward to the rest of the span, not just
+causally-prior keys) on both the primary kernel and, combined, the split
+kernel -- the split kernel's `HAS_BLOCKS` branch additionally subtracts
+`prefix_len` to convert `block_ends`' absolute coordinate into the second
+loop's local one, the one line that's genuinely specific to that kernel's
+handling rather than shared with the primary kernel's. Both matched a
+reference extended to include the same forward-look-within-a-span rule.
+Zero source changes needed beyond the `is_cuda` -> `is_cpu` guard fix
+already applied. Tests: `tests/kernels/test_extend_paged_attention_xpu.py`
+(9 tests total now, up from 4).
 
 ### `moe_router.py` — DONE, zero source changes
 
@@ -503,19 +522,19 @@ retry in `_exact_launch`, exercised on purpose since triggering the real
 `RuntimeError` isn't reproducible on demand). Tests:
 `tests/kernels/test_sampling_xpu.py`.
 
-## Milestone 2 target list: complete
+## Milestone 2 target list: complete, no remaining gaps
 
 All nine originally-listed kernel files have real, hardware-verified
-answers now: eight fully ported/confirmed working (`norm.py`, `rope.py`,
-`causal_conv1d_triton.py`, `attention.py`'s primary paths, `moe_router.py`,
-`fused_moe.py`, `activation.py` -- the one file needing a genuine numerics
-rewrite, not just a guard/kwarg fix -- and `sampling.py`, whose cooperative
-multi-CTA fused kernels were the last real unknown in the whole list) and
-one file with both its paths now genuinely fixed after finding two real,
-distinct Triton/Intel bugs (`moe_align.py` -- see the two write-ups above
-for the large-path masked-atomic bug and the small-path `nblk`-round-trip
-bug). The only scope left from the original nine files: two narrower
-`attention.py` gaps (`k_extend`/`v_extend` split kernel, `block_ends`).
+answers now, every one of them fully ported/confirmed/fixed: `norm.py`,
+`rope.py`, `causal_conv1d_triton.py`, `attention.py` (primary paths *and*
+the `k_extend`/`v_extend` split kernel *and* `block_ends`, on both
+kernels), `moe_router.py`, `fused_moe.py`, `activation.py` (the one file
+needing a genuine numerics rewrite, not just a guard/kwarg fix),
+`sampling.py` (cooperative multi-CTA fused kernels), and `moe_align.py`
+(both paths fixed, after finding two real, distinct Triton/Intel bugs --
+see the two write-ups above for the large-path masked-atomic bug and the
+small-path `nblk`-round-trip bug). Nothing left open from the original
+nine-file target list.
 
 ## Milestone 3 — DONE: first real end-to-end generation on Intel XPU
 
