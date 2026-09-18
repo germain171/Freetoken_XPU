@@ -40,11 +40,25 @@ class LaunchRequest(BaseModel):
     model_id: str
     model_path: str
 
+
+class BenchmarkRequest(BaseModel):
+    model_ids: list[str] | None = None
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 LAUNCHER_PORT = 8900
 FT_SERVE_PORT = 8811
 VERIFIED_MODELS_PATH = REPO_ROOT / "docs" / "intel-port" / "verified_models.json"
+BENCHMARK_RESULTS_PATH = REPO_ROOT / "docs" / "intel-port" / "benchmark_results.json"
+BENCHMARK_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_generate.py"
+
+# Decode throughput thresholds (tok/s, bs=1) used to turn a *measured* benchmark
+# result into the same comfortable/tight/too_large fit label the static
+# weights_gb heuristic produces -- chosen as rough interactive-chat usability
+# bands (streaming reads comfortably above ~8 tok/s; below ~3 tok/s each word
+# visibly lags), not a hard engine limit.
+BENCH_COMFORTABLE_TOK_S = 8.0
+BENCH_TIGHT_TOK_S = 3.0
 
 
 def _find_vcvars64() -> str | None:
@@ -153,24 +167,47 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
     return out
 
 
+def model_run_command(model_id: str) -> str:
+    """The exact command that boots this model with ft serve, meant to be copy-pasted
+    into a terminal (this fork's own or someone else's runner). ``--model-path`` takes a
+    bare HF repo id directly -- freetoken.server.args auto-resolves it via modelscope's
+    snapshot_download if it isn't already a local directory -- so no local path is needed."""
+    return f'ft serve --model-path {model_id} --cuda-graph-max-bs 0 --cors-origins "*"'
+
+
 def recommend(hw: dict) -> list[dict]:
     free_gb = hw.get("free_vram_gb", 0) if hw.get("available") else 0
+    bench = load_benchmark_results().get(hw.get("name") or "", {})
     out = []
     for entry in MODEL_CATALOG:
         need = entry["weights_gb"]
-        if need * 2.5 <= free_gb:
-            fit = "comfortable"
-        elif need * 1.3 <= free_gb:
-            fit = "tight"
+        measured = bench.get(entry["id"])
+        if measured:
+            fit = measured["fit"]
+            tok_s = measured["decode_tok_s"]
+            benchmarked = True
         else:
-            fit = "too_large"
-        out.append({**entry, "fit": fit})
-    # first "comfortable" (or, failing that, first "tight") entry is the headline pick
+            if need * 2.5 <= free_gb:
+                fit = "comfortable"
+            elif need * 1.3 <= free_gb:
+                fit = "tight"
+            else:
+                fit = "too_large"
+            tok_s = None
+            benchmarked = False
+        out.append({
+            **entry, "fit": fit, "tok_s": tok_s, "benchmarked": benchmarked,
+            "command": model_run_command(entry["id"]),
+        })
+    # first "comfortable" (or, failing that, first "tight") entry is the headline pick --
+    # prefer benchmarked entries over the heuristic when both exist for the same tier
     recommended_id = None
     for level in ("comfortable", "tight"):
         candidates = [e for e in out if e["fit"] == level]
         if candidates:
-            recommended_id = max(candidates, key=lambda e: e["weights_gb"])["id"]
+            benchmarked_candidates = [e for e in candidates if e["benchmarked"]]
+            pool = benchmarked_candidates or candidates
+            recommended_id = max(pool, key=lambda e: e["weights_gb"])["id"]
             break
     for e in out:
         e["recommended"] = e["id"] == recommended_id
@@ -196,6 +233,13 @@ def get_cached_models() -> dict[str, dict]:
             continue
         # last_modified revision is the one actually resolved by "main" in practice
         revision = max(repo.revisions, key=lambda r: r.last_modified)
+        # Benchmarking only fetches a model's config.json (see fetch_model_shape) to size
+        # the synthetic test, which otherwise makes scan_cache_dir() report it as "cached"
+        # with no weights actually present -- require a real weight file before offering
+        # "Open chat" for it.
+        has_weights = any(f.file_name.endswith((".safetensors", ".bin")) for f in revision.files)
+        if not has_weights:
+            continue
         out[repo.repo_id] = {
             "path": str(revision.snapshot_path),
             "size_gb": round(repo.size_on_disk / (1 << 30), 2),
@@ -400,6 +444,164 @@ def record_verified_model(model_id: str, model_path: str, hw: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Hardware benchmarking -- the same real-workload throughput measurement done
+# by hand throughout this project's development (benchmarks/bench_intel_xpu_
+# generate.py), run from the web UI against each catalog model's real
+# architecture shape (fetched from its HF config, no checkpoint download
+# needed) so the fit badges and headline recommendation reflect this exact
+# machine's measured tok/s instead of only the weights_gb*k heuristic. Results
+# persist to BENCHMARK_RESULTS_PATH, keyed by GPU name, and are committed and
+# pushed the same best-effort way verified_models.json is.
+# ---------------------------------------------------------------------------
+_bench_jobs: dict[str, dict] = {}
+_bench_jobs_lock = threading.Lock()
+_bench_shape_cache: dict[str, dict] = {}
+
+
+def fetch_model_shape(model_id: str) -> dict:
+    """Pulls just config.json (a few KB, no weights) so the synthetic benchmark
+    model can be built with this model's real hidden/layer/head dimensions --
+    accurate per-size throughput without downloading its checkpoint."""
+    if model_id in _bench_shape_cache:
+        return _bench_shape_cache[model_id]
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(model_id, "config.json")
+    cfg = json.loads(Path(path).read_text())
+    shape = {
+        "hidden_size": cfg["hidden_size"],
+        "intermediate_size": cfg["intermediate_size"],
+        "num_layers": cfg["num_hidden_layers"],
+        "num_heads": cfg["num_attention_heads"],
+        "num_kv_heads": cfg.get("num_key_value_heads", cfg["num_attention_heads"]),
+    }
+    _bench_shape_cache[model_id] = shape
+    return shape
+
+
+def _classify_bench_fit(decode_tok_s: float) -> str:
+    if decode_tok_s >= BENCH_COMFORTABLE_TOK_S:
+        return "comfortable"
+    if decode_tok_s >= BENCH_TIGHT_TOK_S:
+        return "tight"
+    return "too_large"
+
+
+def load_benchmark_results() -> dict:
+    """{gpu_name: {model_id: {decode_tok_s, prefill_tok_s, fit, weights_gb, benchmarked_at}}}"""
+    try:
+        return json.loads(BENCHMARK_RESULTS_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+_benchmark_lock = threading.Lock()
+
+
+def _commit_and_push_benchmarks(gpu_name: str) -> str:
+    rel_path = str(BENCHMARK_RESULTS_PATH.relative_to(REPO_ROOT))
+    _git("add", rel_path)
+    diff = _git("diff", "--cached", "--quiet", rel_path)
+    if diff.returncode == 0:
+        return "no change to push (already recorded identically)"
+    commit = _git("commit", "-m", f"chore(benchmarks): refresh results for {gpu_name}\n\nAuto-recorded by web/launcher.py's benchmark run.")
+    if commit.returncode != 0:
+        return f"commit failed: {commit.stderr.strip()}"
+    push = _git("push")
+    if push.returncode != 0:
+        return f"committed locally, but push failed (offline? no remote access?): {push.stderr.strip()}"
+    return "committed and pushed to GitHub"
+
+
+def _run_benchmark(job_id: str, model_ids: list[str]) -> None:
+    import tempfile
+
+    hw = detect_hardware()
+    gpu_name = hw.get("name") or "unknown-gpu"
+    entries_by_id = {e["id"]: e for e in MODEL_CATALOG}
+    results: list[dict] = []
+    try:
+        for model_id in model_ids:
+            with _bench_jobs_lock:
+                _bench_jobs[job_id]["current_model"] = model_id
+                _bench_jobs[job_id]["log"].append(f"Benchmarking {model_id}...")
+
+            entry = entries_by_id.get(model_id, {"weights_gb": None})
+            result = {"id": model_id, "weights_gb": entry.get("weights_gb")}
+            try:
+                shape = fetch_model_shape(model_id)
+                json_out = Path(tempfile.gettempdir()) / f"ft_bench_{job_id}_{uuid.uuid4().hex[:8]}.json"
+                env = dict(os.environ)
+                env["PYTHONPATH"] = str(REPO_ROOT / "python")
+                proc = subprocess.run(
+                    [sys.executable, str(BENCHMARK_SCRIPT),
+                     "--hidden-size", str(shape["hidden_size"]),
+                     "--intermediate-size", str(shape["intermediate_size"]),
+                     "--num-layers", str(shape["num_layers"]),
+                     "--num-heads", str(shape["num_heads"]),
+                     "--num-kv-heads", str(shape["num_kv_heads"]),
+                     "--prefill-len", "512", "--decode-steps", "64", "--warmup-tokens", "8",
+                     "--json-out", str(json_out)],
+                    cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=240,
+                )
+                if proc.returncode != 0:
+                    tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-6:])
+                    result.update(fit="too_large", decode_tok_s=None, prefill_tok_s=None, error=tail)
+                    with _bench_jobs_lock:
+                        _bench_jobs[job_id]["log"].append(f"{model_id}: failed to run -- {tail.splitlines()[-1] if tail else 'unknown error'}")
+                    results.append(result)
+                    # A size that fails to even boot means every larger catalog size will too
+                    # (VRAM need only grows) -- stop instead of burning time confirming that.
+                    break
+                data = json.loads(json_out.read_text())
+                json_out.unlink(missing_ok=True)
+                fit = _classify_bench_fit(data["decode_tok_s"])
+                result.update(fit=fit, decode_tok_s=data["decode_tok_s"], prefill_tok_s=data["prefill_tok_s"], error=None)
+                with _bench_jobs_lock:
+                    _bench_jobs[job_id]["log"].append(
+                        f"{model_id}: {data['decode_tok_s']:.1f} tok/s decode, {data['prefill_tok_s']:.0f} tok/s prefill -> {fit}")
+                results.append(result)
+            except subprocess.TimeoutExpired:
+                result.update(fit="too_large", decode_tok_s=None, prefill_tok_s=None, error="timed out")
+                with _bench_jobs_lock:
+                    _bench_jobs[job_id]["log"].append(f"{model_id}: timed out")
+                results.append(result)
+                break
+            with _bench_jobs_lock:
+                _bench_jobs[job_id]["results"] = list(results)
+
+        with _benchmark_lock:
+            all_results = load_benchmark_results()
+            gpu_results = all_results.setdefault(gpu_name, {})
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            for r in results:
+                if r.get("decode_tok_s") is None:
+                    continue  # don't persist a failed/timed-out run as if it were measured
+                gpu_results[r["id"]] = {
+                    "decode_tok_s": r["decode_tok_s"], "prefill_tok_s": r["prefill_tok_s"],
+                    "fit": r["fit"], "weights_gb": r["weights_gb"], "benchmarked_at": now,
+                }
+            BENCHMARK_RESULTS_PATH.write_text(json.dumps(all_results, indent=2) + "\n")
+        push_result = _commit_and_push_benchmarks(gpu_name)
+        with _bench_jobs_lock:
+            _bench_jobs[job_id]["log"].append(f"Saved results for {gpu_name} -- {push_result}")
+            _bench_jobs[job_id]["status"] = "done"
+    except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed
+        with _bench_jobs_lock:
+            _bench_jobs[job_id]["status"] = "error"
+            _bench_jobs[job_id]["error"] = str(exc)
+
+
+def start_benchmark(model_ids: list[str] | None) -> str:
+    ids = model_ids or [e["id"] for e in MODEL_CATALOG]
+    job_id = uuid.uuid4().hex[:12]
+    with _bench_jobs_lock:
+        _bench_jobs[job_id] = {"status": "running", "model_ids": ids, "current_model": None, "results": [], "log": []}
+    threading.Thread(target=_run_benchmark, args=(job_id, ids), daemon=True).start()
+    return job_id
+
+
+# ---------------------------------------------------------------------------
 # ft serve process management
 # ---------------------------------------------------------------------------
 _serve_lock = threading.Lock()
@@ -536,6 +738,24 @@ def main() -> None:
     @app.get("/api/verified")
     def api_verified():
         return {"models": load_verified_models()}
+
+    @app.get("/api/benchmark/results")
+    def api_benchmark_results():
+        hw = detect_hardware()
+        return {"gpu": hw.get("name"), "models": load_benchmark_results().get(hw.get("name") or "", {})}
+
+    @app.post("/api/benchmark/start")
+    def api_benchmark_start(req: BenchmarkRequest):
+        job_id = start_benchmark(req.model_ids)
+        return {"job_id": job_id}
+
+    @app.get("/api/benchmark/{job_id}")
+    def api_benchmark_status(job_id: str):
+        with _bench_jobs_lock:
+            job = _bench_jobs.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "unknown job_id"}, status_code=404)
+        return job
 
     @app.get("/api/cached")
     def api_cached():

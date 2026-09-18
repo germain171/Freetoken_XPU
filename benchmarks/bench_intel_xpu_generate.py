@@ -114,6 +114,10 @@ def main() -> None:
     parser.add_argument("--prefill-len", type=int, default=1024, help="Prompt length for the prefill-throughput measurement")
     parser.add_argument("--decode-steps", type=int, default=128, help="max_tokens for the decode-throughput measurement")
     parser.add_argument("--warmup-tokens", type=int, default=8, help="max_tokens for a throwaway warmup call")
+    parser.add_argument("--json-out", default=None,
+                         help="Also write {prefill_tok_s, decode_tok_s, ...shape} as JSON to this path, "
+                              "for tools (e.g. web/launcher.py's benchmark job) that want structured results "
+                              "instead of scraping stdout.")
     args = parser.parse_args()
 
     from freetoken.core import SamplingParams
@@ -155,6 +159,17 @@ def main() -> None:
     decode_tok_s = (args.decode_steps - 1) / decode_time
     print(f"Decode: ~{args.decode_steps} tokens in {decode_time * 1000:.1f} ms "
           f"-> {decode_tok_s:.1f} tok/s (bs=1)")
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps({
+            "prefill_tok_s": round(prefill_tok_s, 1),
+            "decode_tok_s": round(decode_tok_s, 1),
+            "hidden_size": args.hidden_size,
+            "intermediate_size": args.intermediate_size,
+            "num_layers": args.num_layers,
+            "num_heads": args.num_heads,
+            "num_kv_heads": args.num_kv_heads,
+        }))
 
     llm.shutdown()
 

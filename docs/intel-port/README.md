@@ -875,3 +875,38 @@ Nothing about this page is Intel/XPU-specific; it's a plain OpenAI-
 compatible client and would work identically against any `ft serve`
 instance on any backend. The value of building it here was having a real,
 usable way to talk to a model actually running on this port.
+
+## Milestone 6 — DONE: in-browser hardware benchmark drives the recommendation
+
+The landing page's static `weights_gb * k` fit heuristic was a guess about
+what a given GPU can actually run; "Run benchmark" on `web/index.html` now
+runs the real thing instead. For each catalog model it fetches just that
+model's `config.json` from the Hub (a few KB, no checkpoint download) to get
+its real `hidden_size`/`num_hidden_layers`/head counts, then runs
+`benchmarks/bench_intel_xpu_generate.py` with those exact dimensions --
+the same real-workload synthetic-weight throughput test used by hand
+throughout this whole port -- via `web/launcher.py`'s new `/api/benchmark/*`
+endpoints. A model that fails to boot (OOM) stops the run there, since every
+larger catalog size needs strictly more VRAM.
+
+Measured decode tok/s (bs=1) classifies each size as comfortable
+(>= 8 tok/s) / tight (>= 3 tok/s) / too_large, overriding the static
+heuristic for any model that's actually been benchmarked on this exact GPU.
+Results persist to `docs/intel-port/benchmark_results.json`, keyed by GPU
+name, and are committed and pushed the same best-effort way
+`verified_models.json` is -- so the recommendation gets more accurate for
+everyone over time, not just this one machine's session.
+
+Every catalog card (benchmarked or not) also shows the exact `ft serve`
+command for that model with a copy button, for anyone who wants to run it
+in their own terminal instead of through this UI --
+`--model-path` takes the bare HF repo id directly since
+`freetoken.server.args` auto-resolves it via `modelscope.snapshot_download`
+when it isn't already a local directory.
+
+Tested for real on the Arc B60: benchmarked all four catalog sizes (0.5B
+through 7B), all came back "comfortable" on this GPU's 24GB, decode
+throughput ranging ~25-37 tok/s depending on size, and the headline
+recommendation moved to the largest one (7B) as a result -- exactly the
+"informed by real measurement, not a guess" behavior this milestone set
+out to build.

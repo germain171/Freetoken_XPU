@@ -146,6 +146,29 @@
   .running-actions { display: flex; gap: 8px; flex: 0 0 auto; }
   .model-note { font-size: 11.5px; color: var(--text-2); margin-top: 4px; line-height: 1.4; }
   .model-size { font-size: 11px; color: var(--text-2); margin-top: 4px; }
+  .badge.benchmarked { background: rgba(144,170,255,0.16); color: #c7d3ff; border: 1px solid rgba(144,170,255,0.3); }
+
+  .cmd-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .cmd-box {
+    flex: 1 1 auto; min-width: 0; overflow-x: auto; white-space: pre;
+    background: rgba(0,0,0,0.35); border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm); padding: 7px 10px; font-size: 11px; color: var(--text-1);
+  }
+  .copy-btn { padding: 7px 12px; font-size: 11.5px; }
+
+  .bench-status { font-size: 11.5px; color: var(--text-2); margin-left: 12px; }
+  .bench-progress { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
+  .bench-progress-row { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-2); }
+  .bench-progress-row.active { color: var(--text-0); }
+  .bench-progress-row.done { color: var(--good); }
+  .bench-progress-row.failed { color: var(--bad); }
+  .bench-result {
+    margin-top: 16px; padding: 14px 16px; border-radius: var(--radius-sm);
+    background: linear-gradient(150deg, rgba(53,211,153,0.10), rgba(111,146,255,0.06));
+    border: 1px solid rgba(53,211,153,0.30);
+  }
+  .bench-result-title { font-size: 13.5px; font-weight: 600; }
+  .bench-result-sub { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
 
   .btn {
     flex: 0 0 auto;
@@ -244,6 +267,24 @@
     </div>
   </section>
 
+  <section class="glass" id="benchSection">
+    <h2>Benchmark your hardware</h2>
+    <p class="section-lede">Runs the same real-workload throughput test used to develop this fork, sized to each
+      catalog model's real architecture &mdash; no checkpoint download needed. Results directly set the fit badges
+      and recommendation below, and give you a copy-paste command either way.</p>
+    <button class="btn" id="runBenchBtn">Run benchmark</button>
+    <span class="bench-status mono" id="benchStatusText"></span>
+    <div class="bench-progress" id="benchProgress"></div>
+    <div class="bench-result" id="benchResult" style="display:none;">
+      <div class="bench-result-title">Recommended for your hardware: <span id="benchResultLabel" class="mono"></span></div>
+      <div class="bench-result-sub" id="benchResultSub"></div>
+      <div class="cmd-row">
+        <code class="cmd-box mono" id="benchResultCmd"></code>
+        <button class="btn ghost copy-btn" id="benchResultCopyBtn">Copy</button>
+      </div>
+    </div>
+  </section>
+
   <section class="glass" id="modelSection">
     <h2>Recommended models</h2>
     <p class="section-lede">Sized to what your detected hardware can actually run &mdash; not just what exists.</p>
@@ -295,6 +336,7 @@
   var API = ""; // same origin as this page (served by web/launcher.py)
   var verifiedMap = {}; // model id -> verified-models.json entry, loaded before rendering any list
   var cachedMap = {}; // model id -> {path, size_gb}, for models already on disk
+  var recommendationsCache = []; // last /api/recommendations response, for label lookups elsewhere
 
   var els = {
     hwName: document.getElementById("hwName"),
@@ -302,6 +344,14 @@
     vramText: document.getElementById("vramText"),
     vramFill: document.getElementById("vramFill"),
     modelList: document.getElementById("modelList"),
+    runBenchBtn: document.getElementById("runBenchBtn"),
+    benchStatusText: document.getElementById("benchStatusText"),
+    benchProgress: document.getElementById("benchProgress"),
+    benchResult: document.getElementById("benchResult"),
+    benchResultLabel: document.getElementById("benchResultLabel"),
+    benchResultSub: document.getElementById("benchResultSub"),
+    benchResultCmd: document.getElementById("benchResultCmd"),
+    benchResultCopyBtn: document.getElementById("benchResultCopyBtn"),
     progressPanel: document.getElementById("progressPanel"),
     progressModelName: document.getElementById("progressModelName"),
     stepDownload: document.getElementById("stepDownload"),
@@ -389,7 +439,8 @@
     try {
       var res = await fetch(API + "/api/recommendations");
       var data = await res.json();
-      renderModels(data.models || [], els.modelList);
+      recommendationsCache = data.models || [];
+      renderModels(recommendationsCache, els.modelList);
     } catch (err) {
       els.modelList.innerHTML = "";
       var note = document.createElement("div");
@@ -471,7 +522,25 @@
       } else if (isSearchResult) {
         size.textContent = m.id + (m.downloads != null ? " · " + m.downloads.toLocaleString() + " downloads" : "");
       }
+      if (m.tok_s != null) {
+        size.textContent += " · " + m.tok_s + " tok/s decode (benchmarked on your GPU)";
+      }
       info.appendChild(size);
+
+      if (m.command) {
+        var cmdRow = document.createElement("div");
+        cmdRow.className = "cmd-row";
+        var cmdBox = document.createElement("code");
+        cmdBox.className = "cmd-box mono";
+        cmdBox.textContent = m.command;
+        var copyBtn = document.createElement("button");
+        copyBtn.className = "btn ghost copy-btn";
+        copyBtn.textContent = "Copy command";
+        copyBtn.addEventListener("click", function () { copyToClipboard(m.command, copyBtn); });
+        cmdRow.appendChild(cmdBox);
+        cmdRow.appendChild(copyBtn);
+        info.appendChild(cmdRow);
+      }
 
       var cached = cachedMap[m.id];
       var actions = document.createElement("div");
@@ -514,6 +583,104 @@
   }
 
   async function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  async function copyToClipboard(text, btnEl) {
+    // The command is always visible in the box next to this button, so on
+    // clipboard failure (blocked permission, insecure context, etc.) just
+    // point at it instead of a prompt() dialog -- fewer surprising popups,
+    // and it degrades to something that's already true rather than a retry.
+    var original = btnEl.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      btnEl.textContent = "Copied!";
+    } catch (err) {
+      btnEl.textContent = "Select the command above to copy";
+    }
+    setTimeout(function () { btnEl.textContent = original; }, 1800);
+  }
+
+  async function runBenchmark() {
+    els.runBenchBtn.disabled = true;
+    els.runBenchBtn.textContent = "Benchmarking…";
+    els.benchResult.style.display = "none";
+    els.benchProgress.innerHTML = "";
+    els.benchStatusText.textContent = "Starting…";
+
+    var rows = {};
+    var modelIds = null;
+    try {
+      var startRes = await fetch(API + "/api/benchmark/start", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+      }).then(function (r) { return r.json(); });
+      var jobId = startRes.job_id;
+
+      while (true) {
+        await sleep(1500);
+        var job = await fetch(API + "/api/benchmark/" + jobId).then(function (r) { return r.json(); });
+        if (job.error && !job.status) { els.benchStatusText.textContent = "Error: " + job.error; break; }
+
+        if (!modelIds && job.model_ids) {
+          modelIds = job.model_ids;
+          modelIds.forEach(function (id) {
+            rows[id] = document.createElement("div");
+            rows[id].className = "bench-progress-row";
+            rows[id].textContent = id + ": queued";
+            els.benchProgress.appendChild(rows[id]);
+          });
+        }
+
+        // Re-derive every row's state from the full log each tick (cheap -- a
+        // handful of lines) rather than tracking an offset: a line's model id is
+        // only known by matching it against modelIds, so incremental parsing
+        // would need the same lookup anyway, with more state to keep in sync.
+        (job.log || []).forEach(function (line) {
+          var id = (modelIds || []).filter(function (candidate) { return line.indexOf(candidate) === 0; })[0];
+          if (!id || !rows[id]) return;
+          rows[id].textContent = line;
+          rows[id].className = "bench-progress-row " +
+            (line.indexOf("failed") !== -1 || line.indexOf("timed out") !== -1 ? "failed" :
+              (line.indexOf(id + ":") === 0 ? "done" : "active"));
+        });
+
+        els.benchStatusText.textContent = job.status === "running"
+          ? "Benchmarking " + (job.current_model || "…") + "…" : job.status;
+
+        if (job.status === "done" || job.status === "error") break;
+      }
+
+      await Promise.all([loadCached(), loadVerified()]);
+      await loadRecommendations();
+      await showPersistedBenchmark();
+    } catch (err) {
+      els.benchStatusText.textContent = "Benchmark failed: " + err.message;
+    } finally {
+      els.runBenchBtn.disabled = false;
+      els.runBenchBtn.textContent = "Run benchmark";
+    }
+  }
+
+  async function showPersistedBenchmark() {
+    try {
+      var res = await fetch(API + "/api/benchmark/results");
+      var data = await res.json();
+      var models = data.models || {};
+      var best = null;
+      Object.keys(models).forEach(function (id) {
+        var entry = models[id];
+        if (entry.fit === "comfortable" && (!best || entry.weights_gb > best.weights_gb)) {
+          best = Object.assign({ id: id }, entry);
+        }
+      });
+      if (!best) return;
+      var catalogEntry = (recommendationsCache || []).find(function (m) { return m.id === best.id; });
+      els.benchResultLabel.textContent = catalogEntry ? catalogEntry.label : best.id;
+      els.benchResultSub.textContent = best.decode_tok_s + " tok/s decode, " + best.prefill_tok_s +
+        " tok/s prefill · benchmarked " + best.benchmarked_at.slice(0, 10);
+      els.benchResultCmd.textContent = "ft serve --model-path " + best.id + ' --cuda-graph-max-bs 0 --cors-origins "*"';
+      els.benchResultCopyBtn.onclick = function () { copyToClipboard(els.benchResultCmd.textContent, els.benchResultCopyBtn); };
+      els.benchResult.style.display = "";
+    } catch (err) { /* best-effort -- no persisted benchmark yet is fine */ }
+  }
 
   async function startFlow(model) {
     els.hwSection.style.display = "none";
@@ -732,9 +899,10 @@
   els.searchInput.addEventListener("keydown", function (e) {
     if (e.key === "Enter") { e.preventDefault(); runSearch(); }
   });
+  els.runBenchBtn.addEventListener("click", runBenchmark);
 
   loadHardware();
-  Promise.all([loadVerified(), loadCached()]).then(loadRecommendations);
+  Promise.all([loadVerified(), loadCached()]).then(loadRecommendations).then(showPersistedBenchmark);
   checkRunning();
   setInterval(checkRunning, 3000);
 })();
