@@ -31,6 +31,22 @@
         "experts": 8
       },
       "found_at": "2026-09-18T15:33:30Z"
+    },
+    "zai-org/GLM-4.5-Air": {
+      "extra_args": [
+        "--moe-strategy",
+        "cpu",
+        "--moe-cpu-threads",
+        "12"
+      ],
+      "decode_tok_s": 10.1,
+      "expert_weights_gb": 191.2,
+      "fits_host_ram": false,
+      "swept_shape": {
+        "layers": 4,
+        "experts": 8
+      },
+      "found_at": "2026-09-18T15:48:38Z"
     }
   }
 }
