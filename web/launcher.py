@@ -19,6 +19,8 @@ Then open http://127.0.0.1:8900/
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import glob
 import json
 import os
@@ -44,6 +46,10 @@ class LaunchRequest(BaseModel):
 class BenchmarkRequest(BaseModel):
     model_ids: list[str] | None = None
 
+
+class OffloadSweepRequest(BaseModel):
+    configs: list[dict] | None = None
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 LAUNCHER_PORT = 8900
@@ -51,6 +57,7 @@ FT_SERVE_PORT = 8811
 VERIFIED_MODELS_PATH = REPO_ROOT / "docs" / "intel-port" / "verified_models.json"
 BENCHMARK_RESULTS_PATH = REPO_ROOT / "docs" / "intel-port" / "benchmark_results.json"
 BENCHMARK_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_generate.py"
+OFFLOAD_SWEEP_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_moe_generate.py"
 
 # Decode throughput thresholds (tok/s, bs=1) used to turn a *measured* benchmark
 # result into the same comfortable/tight/too_large fit label the static
@@ -96,11 +103,88 @@ def _apply_vcvars_env() -> bool:
 # Hardware detection
 # ---------------------------------------------------------------------------
 
+def _host_ram_gb() -> tuple[float | None, float | None]:
+    """(total_gb, available_gb) physical RAM -- what an offload/hybrid MoE strategy has
+    to spend on CPU-resident expert banks and the host-RAM slot cache, alongside whatever
+    the GPU's own VRAM can't hold."""
+    if sys.platform == "win32":
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        stat = _MemoryStatusEx()
+        stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return None, None
+        return round(stat.ullTotalPhys / (1 << 30), 1), round(stat.ullAvailPhys / (1 << 30), 1)
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        avail = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+        return round(total / (1 << 30), 1), round(avail / (1 << 30), 1)
+    except (ValueError, OSError, AttributeError):
+        return None, None
+
+
+@functools.lru_cache(maxsize=1)
+def _disk_read_mb_s() -> float | None:
+    """Quick sequential write+read throughput probe against the Hugging Face cache's
+    drive (or the repo's own drive if the cache doesn't exist yet) -- that's the disk any
+    checkpoint download or CPU-offloaded expert bank actually streams through, so it's the
+    number that matters for "is this box's storage the bottleneck," not an abstract
+    fio-style figure. Approximate: doesn't defeat the OS page cache (needs unaligned reads
+    the standard library can't easily do portably), so this trends optimistic on repeated
+    runs against the same file within one process's uptime -- fine for "is this a spinning
+    HDD or an NVMe," not meant as a rigorous storage benchmark. Cached per-process (one real
+    disk write+read is enough; this is meant to characterize the drive, not be re-measured
+    on every /api/hardware poll)."""
+    try:
+        from huggingface_hub import constants as hf_constants
+        target_dir = Path(hf_constants.HF_HUB_CACHE)
+    except Exception:  # noqa: BLE001 -- best-effort location choice, never fatal
+        target_dir = REPO_ROOT
+    size_mb = 256
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        probe = target_dir / f".ft_disk_probe_{uuid.uuid4().hex[:8]}.tmp"
+        chunk = os.urandom(1 << 20)  # incompressible, defeats transparent filesystem compression
+        try:
+            with open(probe, "wb") as f:
+                for _ in range(size_mb):
+                    f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+            start = time.perf_counter()
+            with open(probe, "rb") as f:
+                while f.read(1 << 20):
+                    pass
+            elapsed = time.perf_counter() - start
+            return round(size_mb / elapsed, 1) if elapsed > 0 else None
+        finally:
+            probe.unlink(missing_ok=True)
+    except OSError:
+        return None
+
+
+def _detect_host_resources() -> dict:
+    ram_total_gb, ram_free_gb = _host_ram_gb()
+    return {
+        "cpu_logical_cores": os.cpu_count(),
+        "host_ram_total_gb": ram_total_gb,
+        "host_ram_free_gb": ram_free_gb,
+        "disk_read_mb_s": _disk_read_mb_s(),
+    }
+
+
 def detect_hardware() -> dict:
+    host = _detect_host_resources()
     try:
         import torch
     except ImportError:
-        return {"available": False, "reason": "torch not importable in this Python"}
+        return {"available": False, "reason": "torch not importable in this Python", **host}
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
         props = torch.xpu.get_device_properties(0)
@@ -113,6 +197,7 @@ def detect_hardware() -> dict:
             "free_vram_gb": round(free_bytes / (1 << 30), 1),
             "subslices": getattr(props, "gpu_subslice_count", None),
             "driver_version": getattr(props, "driver_version", None),
+            **host,
         }
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
@@ -123,8 +208,9 @@ def detect_hardware() -> dict:
             "name": props.name,
             "total_vram_gb": round(total_bytes / (1 << 30), 1),
             "free_vram_gb": round(free_bytes / (1 << 30), 1),
+            **host,
         }
-    return {"available": False, "reason": "no CUDA or XPU device found"}
+    return {"available": False, "reason": "no CUDA or XPU device found", **host}
 
 
 # ---------------------------------------------------------------------------
@@ -705,6 +791,114 @@ def start_benchmark(model_ids: list[str] | None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# MoE CPU-offload sweep (docs/intel-port/README.md, Milestone 7+) -- exercises
+# --moe-strategy cpu/offload/hybrid across a small matrix using
+# bench_intel_xpu_moe_generate.py, sized from this machine's real CPU core
+# count. As of Milestone 7, only "cpu" (every MoE layer computed on the CPU
+# executor) actually completes: it never calls OffloadMoeCache.copy_missing(),
+# so it doesn't need the zero-copy gather kernel that blocks offload/hybrid.
+# This sweep exists to report that clearly per config, not to claim every
+# strategy works -- each failure is classified against the known blocker so
+# the UI can tell "known gap" apart from "something new broke."
+# ---------------------------------------------------------------------------
+_offload_sweep_jobs: dict[str, dict] = {}
+_offload_sweep_jobs_lock = threading.Lock()
+
+_ZERO_COPY_BLOCKER_MARKERS = ("fast_index_copy", "Could not find CUDA installation")
+
+
+def _classify_offload_failure(stderr_tail: str) -> str:
+    if any(marker in stderr_tail for marker in _ZERO_COPY_BLOCKER_MARKERS):
+        return "blocked: zero-copy gather kernel not ported yet (docs/intel-port/README.md, Milestone 7)"
+    if "_cpu_moe" in stderr_tail and ("ImportError" in stderr_tail or "DLL load failed" in stderr_tail):
+        return "blocked: native _cpu_moe extension not built for this Python (see Milestone 7's experimental build recipe)"
+    return "error"
+
+
+def default_offload_sweep_configs(hw: dict) -> list[dict]:
+    """cpu-strategy thread-count sweep (the one lever that's actually meaningful for the
+    only offload-family strategy that works today) sized to this machine's real core
+    count, plus one offload and one hybrid config included specifically to demonstrate
+    -- with a real, current error, not a guess -- that partial-layer configs still hit
+    the Milestone 7 blocker."""
+    cores = hw.get("cpu_logical_cores") or 4
+    thread_points = sorted({max(1, cores // 4), max(1, cores // 2), cores})
+    configs = [{"moe_strategy": "cpu", "moe_cpu_threads": t} for t in thread_points]
+    configs.append({"moe_strategy": "offload", "moe_cpu_layers": "0.5"})
+    configs.append({"moe_strategy": "hybrid", "moe_cpu_layers": "0.5"})
+    return configs
+
+
+def _run_offload_sweep(job_id: str, configs: list[dict]) -> None:
+    import tempfile
+
+    results: list[dict] = []
+    try:
+        for cfg in configs:
+            label = ", ".join(f"{k}={v}" for k, v in cfg.items())
+            with _offload_sweep_jobs_lock:
+                _offload_sweep_jobs[job_id]["current_config"] = cfg
+                _offload_sweep_jobs[job_id]["log"].append(f"Running {label}...")
+
+            result = {"config": cfg}
+            json_out = Path(tempfile.gettempdir()) / f"ft_offload_sweep_{job_id}_{uuid.uuid4().hex[:8]}.json"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO_ROOT / "python")
+            args = [
+                sys.executable, str(OFFLOAD_SWEEP_SCRIPT),
+                "--num-layers", "4", "--num-experts", "8",
+                "--prefill-len", "64", "--decode-steps", "16",
+                "--json-out", str(json_out),
+            ]
+            for key, value in cfg.items():
+                args += [f"--{key.replace('_', '-')}", str(value)]
+            try:
+                proc = subprocess.run(
+                    args, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=180,
+                )
+                if proc.returncode != 0:
+                    tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-8:])
+                    reason = _classify_offload_failure(tail)
+                    result.update(status=reason, decode_tok_s=None, prefill_tok_s=None, error=tail)
+                    with _offload_sweep_jobs_lock:
+                        _offload_sweep_jobs[job_id]["log"].append(f"{label}: {reason}")
+                else:
+                    data = json.loads(json_out.read_text())
+                    json_out.unlink(missing_ok=True)
+                    result.update(
+                        status="ok", decode_tok_s=data["decode_tok_s"],
+                        prefill_tok_s=data["prefill_tok_s"], error=None,
+                    )
+                    with _offload_sweep_jobs_lock:
+                        _offload_sweep_jobs[job_id]["log"].append(f"{label}: {data['decode_tok_s']:.1f} tok/s decode")
+            except subprocess.TimeoutExpired:
+                result.update(status="timed out", decode_tok_s=None, prefill_tok_s=None, error="timed out")
+                with _offload_sweep_jobs_lock:
+                    _offload_sweep_jobs[job_id]["log"].append(f"{label}: timed out")
+            results.append(result)
+            with _offload_sweep_jobs_lock:
+                _offload_sweep_jobs[job_id]["results"] = list(results)
+
+        with _offload_sweep_jobs_lock:
+            _offload_sweep_jobs[job_id]["status"] = "done"
+    except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed
+        with _offload_sweep_jobs_lock:
+            _offload_sweep_jobs[job_id]["status"] = "error"
+            _offload_sweep_jobs[job_id]["error"] = str(exc)
+
+
+def start_offload_sweep(configs: list[dict] | None) -> str:
+    cfgs = configs or default_offload_sweep_configs(detect_hardware())
+    job_id = uuid.uuid4().hex[:12]
+    with _offload_sweep_jobs_lock:
+        _offload_sweep_jobs[job_id] = {
+            "status": "running", "configs": cfgs, "current_config": None, "results": [], "log": [],
+        }
+    threading.Thread(target=_run_offload_sweep, args=(job_id, cfgs), daemon=True).start()
+    return job_id
+
+
+# ---------------------------------------------------------------------------
 # ft serve process management
 # ---------------------------------------------------------------------------
 _serve_lock = threading.Lock()
@@ -860,6 +1054,19 @@ def main() -> None:
     def api_benchmark_status(job_id: str):
         with _bench_jobs_lock:
             job = _bench_jobs.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "unknown job_id"}, status_code=404)
+        return job
+
+    @app.post("/api/offload_sweep/start")
+    def api_offload_sweep_start(req: OffloadSweepRequest):
+        job_id = start_offload_sweep(req.configs)
+        return {"job_id": job_id}
+
+    @app.get("/api/offload_sweep/{job_id}")
+    def api_offload_sweep_status(job_id: str):
+        with _offload_sweep_jobs_lock:
+            job = _offload_sweep_jobs.get(job_id)
         if job is None:
             return JSONResponse({"error": "unknown job_id"}, status_code=404)
         return job

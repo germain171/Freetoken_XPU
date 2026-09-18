@@ -800,21 +800,21 @@ don't fit resident on one Arc B60.
   worse, the kind of runaway system-memory pressure hit while chasing the bug above). Kept
   even though it wasn't the actual cause here, since it's cheap, upstream-endorsed, and a
   real safety improvement for any future genuine OOM on this hardware.
-- ~~The offload/hybrid/cpu MoE strategies are entirely untested on XPU~~ **IN PROGRESS,
-  see Milestone 7.** The Python-level device branching is done and two real build bugs got
-  fixed along the way, but it's still blocked on `copy_missing()`'s unconditional zero-copy
-  `fast_index_copy` gather kernel (JIT-compiled CUDA, no portable version exists) -- a
-  genuine next step, not vague follow-up. A real Qwen3-Coder-30B-A3B-scale throughput
-  comparison against llama.cpp's number above would need this working, since the full
-  model's expert weights (~58 GB at bf16) don't fit resident on one Arc B60.
-- **Benchmark a broader range of real-world hardware profiles once Milestone 7 lands** --
-  low-VRAM cards (e.g. 8GB) paired with a strong CPU and fast NVMe, exercising
-  `--moe-strategy offload/hybrid` with some experts CPU-resident instead of every catalog
-  model needing to fit fully in VRAM. Concretely: add CPU core count, host RAM, and NVMe
-  read speed to `web/launcher.py`'s `detect_hardware()`, and a benchmark mode that sweeps
-  `--moe-cpu-layers`/`--moe-cache-size` (or lets `--moe-cache-auto` decide) instead of only
-  ever testing "does it fit fully resident." Blocked on Milestone 7's remaining gap, not
-  useful to start before that's real.
+- ~~The offload/hybrid/cpu MoE strategies are entirely untested on XPU~~ **PARTIALLY DONE,
+  see Milestones 7-8.** `--moe-strategy cpu` (every layer CPU-resident) works end-to-end --
+  it never needs the zero-copy gather kernel `offload`/`hybrid` are still blocked on, since
+  it skips `copy_missing()` entirely. That remaining gap (JIT-compiled CUDA `fast_index_copy`,
+  no portable version exists) is a genuine next step, not vague follow-up -- it's what
+  stands between "CPU offload works" and "*partial* GPU+CPU offload works." A real
+  Qwen3-Coder-30B-A3B-scale throughput comparison against llama.cpp's number above would
+  still need `offload`/`hybrid` working, since the full model's expert weights (~58 GB at
+  bf16) don't fit resident on one Arc B60 even with attention/router on GPU alone.
+- ~~Benchmark a broader range of real-world hardware profiles~~ **DONE for the strategies
+  that work, see Milestone 8.** `detect_hardware()` now reports CPU core count, host
+  RAM, and disk read speed, and a `/api/offload_sweep/*` job sweeps `--moe-strategy cpu`
+  across real thread counts (plus one `offload`/`hybrid` config each, to demonstrate the
+  Milestone 7 blocker with a live error instead of a guess). Sweeping `--moe-cache-size`
+  meaningfully still needs `offload`/`hybrid` working first -- `cpu` ignores it entirely.
 - **GGUF loading for arbitrary architectures** is itself an open upstream roadmap item
   (issue #79, under Quantization: "GGUF: support GGUF checkpoints and their quantization
   types across model architectures" -- unchecked). If/when that lands, it would let this
@@ -1071,3 +1071,78 @@ built `.pyd` so it's loadable (`_pinned_tensor`'s CUDA calls will still fail
 at runtime with no real driver -- expected, and harmless since `pinned.py`
 never calls into it off CUDA -- but `_cpu_moe`'s non-CUDA code paths, the
 ones this milestone's Python fixes actually use, work).
+
+### Update -- `--moe-strategy cpu` (every MoE layer on the CPU) actually works
+
+Re-reading `layers/moe.py`'s decode dispatch turned up something the static
+analysis missed: `_decode_routed()` branches on `cache.is_cpu_layer(layer_id)`
+*before* it ever reaches `ensure_experts()`/`copy_missing()` --
+
+```python
+if cache.is_cpu_layer(self.layer_id):
+    return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
+```
+
+-- and `--moe-strategy cpu` resolves `cpu_layer_ids = frozenset(range(num_moe_layers))`
+(`engine.py::_resolve_cpu_layers`): *every* layer takes this branch, so
+`copy_missing()` -- and the zero-copy `fast_index_copy` kernel inside it --
+is never called at all for this strategy. `offload` and `hybrid` still hit
+it (any layer not on the CPU still goes through the GPU slot-cache path),
+but plain `cpu` doesn't need it in the first place.
+
+Tested for real on the Arc B60 (synthetic Qwen3-MoE, 4 layers / 8 experts,
+using this milestone's built extensions): **`--moe-strategy cpu` completes
+load, warmup, prefill, and 16 decode steps with no crash, output correctly
+shaped** -- the first successful run of any offload-family strategy on this
+port. Real numbers (scalar ISA -- no AVX512 path detected on this CPU),
+sweeping `--moe-cpu-threads`:
+
+| threads | decode tok/s |
+|---|---|
+| 3  | 18.2 |
+| 6  | 26.2 |
+| 12 | 18.2 |
+
+Throughput peaks around half the logical core count and *drops* at full
+subscription -- consistent with this being memory-bandwidth-bound GEMV
+(the executor's own design note in `cpu_executor.py` says as much: SMT
+siblings only contend for a physical core's load ports) rather than
+compute-bound, so oversubscribing hurts. This is real, useful data for
+exactly the "low-VRAM card + strong CPU" scenario Milestone 6's TODO named,
+achieved without needing the zero-copy kernel port at all.
+
+## Milestone 8 -- DONE: CPU/RAM/disk hardware detection + a CPU-offload sweep tool
+
+Milestone 6's benchmark only ever asked "does this model fit in VRAM."
+`web/launcher.py`'s `detect_hardware()` now also reports `cpu_logical_cores`
+(`os.cpu_count()`), `host_ram_total_gb`/`host_ram_free_gb` (`GlobalMemoryStatusEx`
+on Windows, `os.sysconf` elsewhere), and `disk_read_mb_s` (a real, cached-once
+sequential write+read probe against the Hugging Face cache's own drive --
+approximate, since defeating the OS page cache portably isn't practical from
+pure Python, but enough to tell a spinning disk from an NVMe). Shown in the
+landing page's hardware card alongside the existing GPU/VRAM readout.
+
+A new `/api/offload_sweep/*` job (mirroring the Milestone 6 benchmark job's
+shape) runs `benchmarks/bench_intel_xpu_moe_generate.py` across a small
+config matrix, sized from the real core count above: `--moe-strategy cpu` at
+1/4, 1/2, and full thread count (the table above), plus one `offload` and one
+`hybrid` config specifically to demonstrate -- with a real, current error,
+not a guess -- that partial-GPU+CPU configs still hit the Milestone 7
+blocker. Each failure is pattern-matched against that known error
+(`fast_index_copy` / `Could not find CUDA installation` in the traceback,
+or `_cpu_moe` failing to import) and labeled "blocked: ..." rather than a
+bare "error," so the UI (and anyone reading the JSON) can tell a known,
+documented gap apart from something new breaking. Surfaced on the landing
+page as a "CPU-offload sweep (experimental)" section, clearly labeled as
+such, right below the main benchmark.
+
+Tested for real end-to-end through the actual browser UI, not just the API:
+clicked "Run CPU-offload sweep," watched all five configs run live (three
+`cpu` results with real tok/s, two `offload`/`hybrid` results correctly
+reporting the Milestone 7 blocker), no console errors.
+
+Not done, deliberately: sweeping `--moe-cache-size` was scoped in the
+original TODO too, but it's a no-op for `cpu` (fixed two-layer buffer,
+ignores it) and only matters for `offload`/`hybrid`, which don't run yet --
+nothing to usefully sweep there until Milestone 7's blocker clears. Revisit
+once it does.

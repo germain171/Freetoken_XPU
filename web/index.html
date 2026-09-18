@@ -290,6 +290,19 @@
     </div>
   </section>
 
+  <section class="glass" id="sweepSection">
+    <h2>CPU-offload sweep <span class="badge unknown">experimental</span></h2>
+    <p class="section-lede">For low-VRAM cards paired with a strong CPU: sweeps
+      <code>--moe-strategy cpu</code> across this machine's real thread count, so MoE experts run
+      entirely on the CPU instead of needing GPU memory. <code>offload</code>/<code>hybrid</code>
+      (partial GPU+CPU) are included too, but as of this fork's Milestone 7 they still hit a real,
+      documented blocker (a CUDA-only zero-copy kernel with no XPU port yet) &mdash; this sweep
+      reports that plainly instead of hiding it.</p>
+    <button class="btn" id="runSweepBtn">Run CPU-offload sweep</button>
+    <span class="bench-status mono" id="sweepStatusText"></span>
+    <div class="bench-progress" id="sweepProgress"></div>
+  </section>
+
   <section class="glass" id="modelSection">
     <h2>Recommended models</h2>
     <p class="section-lede">Sized to what your detected hardware can actually run &mdash; not just what exists.</p>
@@ -357,6 +370,9 @@
     benchResultSub: document.getElementById("benchResultSub"),
     benchResultCmd: document.getElementById("benchResultCmd"),
     benchResultCopyBtn: document.getElementById("benchResultCopyBtn"),
+    runSweepBtn: document.getElementById("runSweepBtn"),
+    sweepStatusText: document.getElementById("sweepStatusText"),
+    sweepProgress: document.getElementById("sweepProgress"),
     progressPanel: document.getElementById("progressPanel"),
     progressModelName: document.getElementById("progressModelName"),
     stepDownload: document.getElementById("stepDownload"),
@@ -386,19 +402,31 @@
 
   function fmtGB(n) { return n.toFixed(1) + " GB"; }
 
+  function hostResourceBits(hw) {
+    var bits = [];
+    if (hw.cpu_logical_cores) bits.push(hw.cpu_logical_cores + " CPU threads");
+    if (hw.host_ram_total_gb != null) {
+      bits.push(fmtGB(hw.host_ram_free_gb != null ? hw.host_ram_free_gb : hw.host_ram_total_gb) +
+        (hw.host_ram_free_gb != null ? " free / " + fmtGB(hw.host_ram_total_gb) + " RAM" : " RAM"));
+    }
+    if (hw.disk_read_mb_s != null) bits.push(Math.round(hw.disk_read_mb_s) + " MB/s disk");
+    return bits;
+  }
+
   async function loadHardware() {
     try {
       var res = await fetch(API + "/api/hardware");
       var hw = await res.json();
       if (!hw.available) {
         els.hwName.textContent = "No Intel XPU or CUDA device detected";
-        els.hwSub.textContent = hw.reason || "";
+        els.hwSub.textContent = [hw.reason || ""].concat(hostResourceBits(hw)).filter(Boolean).join(" · ");
         return hw;
       }
       els.hwName.textContent = hw.name + (hw.backend ? " (" + hw.backend.toUpperCase() + ")" : "");
       var bits = [];
       if (hw.subslices) bits.push(hw.subslices + " subslices");
       if (hw.driver_version) bits.push("driver " + hw.driver_version);
+      bits = bits.concat(hostResourceBits(hw));
       els.hwSub.textContent = bits.join(" · ");
       var used = hw.total_vram_gb - hw.free_vram_gb;
       els.vramText.textContent = fmtGB(used) + " / " + fmtGB(hw.total_vram_gb);
@@ -687,6 +715,72 @@
     } catch (err) { /* best-effort -- no persisted benchmark yet is fine */ }
   }
 
+  function sweepConfigLabel(cfg) {
+    return Object.keys(cfg).map(function (k) { return k + "=" + cfg[k]; }).join(", ");
+  }
+
+  async function runOffloadSweep() {
+    els.runSweepBtn.disabled = true;
+    els.runSweepBtn.textContent = "Sweeping…";
+    els.sweepProgress.innerHTML = "";
+    els.sweepStatusText.textContent = "Starting…";
+
+    var rows = {};
+    try {
+      var startRes = await fetch(API + "/api/offload_sweep/start", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+      }).then(function (r) { return r.json(); });
+      var jobId = startRes.job_id;
+      var configs = null;
+
+      while (true) {
+        await sleep(2000);
+        var job = await fetch(API + "/api/offload_sweep/" + jobId).then(function (r) { return r.json(); });
+        if (job.error && !job.status) { els.sweepStatusText.textContent = "Error: " + job.error; break; }
+
+        if (!configs && job.configs) {
+          configs = job.configs;
+          configs.forEach(function (cfg) {
+            var label = sweepConfigLabel(cfg);
+            rows[label] = document.createElement("div");
+            rows[label].className = "bench-progress-row";
+            rows[label].textContent = label + ": queued";
+            els.sweepProgress.appendChild(rows[label]);
+          });
+        }
+
+        (job.results || []).forEach(function (r) {
+          var label = sweepConfigLabel(r.config);
+          if (!rows[label]) return;
+          if (r.status === "ok") {
+            rows[label].textContent = label + ": " + r.decode_tok_s + " tok/s decode, " +
+              r.prefill_tok_s + " tok/s prefill";
+            rows[label].className = "bench-progress-row done";
+          } else {
+            rows[label].textContent = label + ": " + r.status;
+            rows[label].className = "bench-progress-row failed";
+          }
+        });
+
+        if (job.current_config && job.status === "running") {
+          var currentLabel = sweepConfigLabel(job.current_config);
+          var resolved = (job.results || []).some(function (r) { return sweepConfigLabel(r.config) === currentLabel; });
+          if (!resolved && rows[currentLabel]) rows[currentLabel].className = "bench-progress-row active";
+        }
+
+        els.sweepStatusText.textContent = job.status === "running"
+          ? "Running " + (job.current_config ? sweepConfigLabel(job.current_config) : "…") + "…" : job.status;
+
+        if (job.status === "done" || job.status === "error") break;
+      }
+    } catch (err) {
+      els.sweepStatusText.textContent = "Sweep failed: " + err.message;
+    } finally {
+      els.runSweepBtn.disabled = false;
+      els.runSweepBtn.textContent = "Run CPU-offload sweep";
+    }
+  }
+
   async function startFlow(model) {
     els.hwSection.style.display = "none";
     els.modelSection.style.display = "none";
@@ -905,6 +999,7 @@
     if (e.key === "Enter") { e.preventDefault(); runSearch(); }
   });
   els.runBenchBtn.addEventListener("click", runBenchmark);
+  els.runSweepBtn.addEventListener("click", runOffloadSweep);
 
   loadHardware();
   Promise.all([loadVerified(), loadCached()]).then(loadRecommendations).then(showPersistedBenchmark);

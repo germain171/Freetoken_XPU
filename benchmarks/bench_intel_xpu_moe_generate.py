@@ -151,6 +151,22 @@ def main() -> None:
                               "'hybrid'/'offload'/'cpu' exercise the CPU-executor/expert-cache plain-copy "
                               "fallback (docs/intel-port/README.md, Milestone 7) -- correctness-only on "
                               "XPU right now, no async CPU/GPU overlap.")
+    parser.add_argument("--moe-cpu-layers", default=None,
+                         help="With --moe-strategy offload/hybrid: which layers compute on the CPU "
+                              "executor -- a count ('8'), a fraction ('0.5'), an explicit id list "
+                              "('3,7,11'), or 'auto'. Unset leaves it to the engine's own default. "
+                              "See web/launcher.py's offload-sweep job, which iterates this.")
+    parser.add_argument("--moe-cache-size", type=int, default=None,
+                         help="With --moe-strategy offload/hybrid: GPU-resident expert slot count. "
+                              "Unset falls back to moe_cache_auto=True (sized from free VRAM).")
+    parser.add_argument("--moe-cpu-threads", type=int, default=None,
+                         help="Worker thread count for --moe-strategy cpu/hybrid's CPU executor. "
+                              "0 = one thread per physical core (the engine's own auto sizing). "
+                              "Unset leaves it to the engine's own default.")
+    parser.add_argument("--json-out", default=None,
+                         help="Also write {prefill_tok_s, decode_tok_s, moe_strategy, moe_cpu_layers, "
+                              "moe_cache_size} as JSON to this path (web/launcher.py's offload sweep "
+                              "reads this instead of scraping stdout).")
     args = parser.parse_args()
 
     from freetoken.core import SamplingParams
@@ -167,14 +183,22 @@ def main() -> None:
           f"top-{shape.num_experts_per_tok}, hidden={shape.hidden_size}, "
           f"moe_intermediate={shape.moe_intermediate_size})")
 
-    llm = LLM(
+    llm_kwargs = dict(
         model_path=str(model_dir), dtype=torch.bfloat16, cuda_graph_max_bs=0,
         use_dummy_weight=True, moe_strategy=args.moe_strategy,
+    )
+    if args.moe_cpu_layers is not None:
+        llm_kwargs["moe_cpu_layers"] = args.moe_cpu_layers
+    if args.moe_cpu_threads is not None:
+        llm_kwargs["moe_cpu_threads"] = args.moe_cpu_threads
+    if args.moe_cache_size is not None:
+        llm_kwargs["moe_cache_size"] = args.moe_cache_size
+    else:
         # offload/hybrid need a sized expert cache (moe_cache_size=0 raises); "cpu" sizes
         # its own fixed buffer and ignores this, "fused" doesn't use a cache at all -- auto
-        # is a safe default across all four strategies.
-        moe_cache_auto=True,
-    )
+        # is a safe default across all four strategies when no explicit size is swept.
+        llm_kwargs["moe_cache_auto"] = True
+    llm = LLM(**llm_kwargs)
     print(f"Engine booted on device: {llm.device} -- MoE routing/align/fused-GEMM "
           f"kernels all live on the real forward path now, not just kernel unit tests.")
 
@@ -194,6 +218,16 @@ def main() -> None:
     decode_tok_s = (args.decode_steps - 1) / decode_time
     print(f"Decode: ~{args.decode_steps} tokens in {decode_time * 1000:.1f} ms "
           f"-> {decode_tok_s:.1f} tok/s (bs=1)")
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps({
+            "prefill_tok_s": round(prefill_tok_s, 1),
+            "decode_tok_s": round(decode_tok_s, 1),
+            "moe_strategy": args.moe_strategy,
+            "moe_cpu_layers": args.moe_cpu_layers,
+            "moe_cache_size": args.moe_cache_size,
+            "moe_cpu_threads": args.moe_cpu_threads,
+        }))
 
     llm.shutdown()
     print("Shutdown OK -- no crash across load, routing, prefill, and decode.")
