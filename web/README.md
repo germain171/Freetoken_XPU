@@ -1,10 +1,29 @@
 # web/
 
-`chat.html` — a self-contained chat UI (no build step, no dependencies) that talks
-directly to `ft serve`'s OpenAI-compatible API (`/v1/models`, `/v1/chat/completions`,
-streaming). Built as the first GUI front end for this Intel-port fork; see
-`docs/intel-port/README.md`'s Milestone 4/5 for the server-side fixes that make
-`ft serve` work on Windows at all.
+Three pages, one shared backend (`launcher.py`), linked by a nav bar on each:
+
+- **`benchmark.html`** — detect hardware, run the real-workload throughput benchmark,
+  the CPU-offload sweep, and "Find optimal settings" per MoE model
+  (docs/intel-port/README.md, Milestones 6-9). Measurement only, no launching.
+- **`search.html`** — the recommended-models catalog (filterable by fit), Hugging Face
+  search, the MoE model list, and the actual download/launch flow. `index.html`
+  redirects here.
+- **`chat.html`** — a self-contained chat UI (no build step, no dependencies) that talks
+  directly to `ft serve`'s OpenAI-compatible API (`/v1/models`, `/v1/chat/completions`,
+  streaming). Built as the first GUI front end for this Intel-port fork; see
+  `docs/intel-port/README.md`'s Milestone 4/5 for the server-side fixes that make
+  `ft serve` work on Windows at all.
+
+`common.js` holds the hardware-card and running-banner logic shared between
+`benchmark.html` and `search.html` (both use the same element ids for that markup).
+`chat.html`'s layout is different enough that it keeps its own inline script.
+
+## Run it
+
+The normal path is `web/launcher.py` (see the repo root's `GETTING_STARTED.md`) --
+it serves all three pages, detects hardware, runs benchmarks, and manages the actual
+`ft serve` process for you. The rest of this section is for running `chat.html` standalone
+against a `ft serve` you started yourself.
 
 ## Run it
 

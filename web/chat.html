@@ -408,6 +408,24 @@
     .brand-sub { max-width: 140px; }
     .bubble { max-width: 88%; }
   }
+
+  /* ---- top nav ---- */
+  .topnav { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; gap: 12px; flex-wrap: wrap; flex: 0 0 auto; }
+  .topnav-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 13px; text-decoration: none; color: var(--text-0); }
+  .topnav-brand .brand-mark {
+    width: 24px; height: 24px; border-radius: 8px; flex: 0 0 auto;
+    background: linear-gradient(145deg, var(--glow-a), var(--glow-b));
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 10px; letter-spacing: -0.02em; color: white;
+  }
+  .topnav-links { display: flex; gap: 6px; }
+  .topnav-link {
+    padding: 6px 12px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    color: var(--text-1); text-decoration: none; white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .topnav-link:hover { color: var(--text-0); background: var(--glass-fill-strong); }
+  .topnav-link.active { color: white; background: linear-gradient(150deg, var(--glow-a), var(--glow-b)); }
 </style>
 </head>
 <body>
@@ -415,6 +433,15 @@
 <div class="glow-field"><span class="g3"></span></div>
 
 <div class="app">
+  <nav class="topnav glass">
+    <a href="search.html" class="topnav-brand"><span class="brand-mark">FTx</span> FreeToken_XPU</a>
+    <div class="topnav-links">
+      <a href="search.html" class="topnav-link">Search</a>
+      <a href="benchmark.html" class="topnav-link">Benchmark</a>
+      <a href="chat.html" class="topnav-link active">Chat</a>
+    </div>
+  </nav>
+
   <header class="glass">
     <div class="brand">
       <div class="brand-mark">FTx</div>
@@ -712,7 +739,7 @@
     els.unloadModelBtn.textContent = "Unloading…";
     try {
       await fetch(launcherBaseUrl() + "/api/unload", { method: "POST" });
-      window.location.href = "index.html";
+      window.location.href = "search.html";
     } catch (err) {
       els.unloadModelBtn.disabled = false;
       els.unloadModelBtn.textContent = "Unload model";

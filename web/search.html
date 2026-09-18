@@ -1,0 +1,870 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FreeToken_XPU -- Search</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg-0: #08090d;
+    --glow-a: #3b5bff;
+    --glow-b: #7a4dff;
+    --glow-c: #1fb37a;
+    --glass-fill: rgba(255, 255, 255, 0.055);
+    --glass-fill-strong: rgba(255, 255, 255, 0.09);
+    --glass-border: rgba(255, 255, 255, 0.10);
+    --glass-border-strong: rgba(255, 255, 255, 0.16);
+    --text-0: #eef0f6;
+    --text-1: #aab0c2;
+    --text-2: #6d7488;
+    --accent: #6f92ff;
+    --accent-strong: #90aaff;
+    --good: #35d399;
+    --warn: #ffb454;
+    --bad: #ff6b6b;
+    --radius-lg: 20px;
+    --radius-md: 14px;
+    --radius-sm: 10px;
+    --shadow-glass: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg-0);
+    color: var(--text-0);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 0 16px;
+  }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+
+  .glow-field { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+  .glow-field::before, .glow-field::after, .glow-field .g3 { content: ""; position: absolute; border-radius: 50%; filter: blur(90px); opacity: 0.30; }
+  .glow-field::before { width: 620px; height: 620px; background: var(--glow-a); top: -220px; left: -160px; animation: drift1 26s ease-in-out infinite alternate; }
+  .glow-field::after { width: 560px; height: 560px; background: var(--glow-b); bottom: -260px; right: -160px; animation: drift2 30s ease-in-out infinite alternate; }
+  .glow-field .g3 { width: 420px; height: 420px; background: var(--glow-c); top: 45%; left: 65%; opacity: 0.14; animation: drift3 34s ease-in-out infinite alternate; }
+  @keyframes drift1 { from { transform: translate(0,0);} to { transform: translate(60px,40px);} }
+  @keyframes drift2 { from { transform: translate(0,0);} to { transform: translate(-50px,-30px);} }
+  @keyframes drift3 { from { transform: translate(0,0) scale(1);} to { transform: translate(-30px,20px) scale(1.08);} }
+  @media (prefers-reduced-motion: reduce) { .glow-field::before,.glow-field::after,.glow-field .g3 { animation:none; } }
+
+  .app {
+    position: relative; z-index: 1;
+    max-width: 760px; margin: 0 auto;
+    min-height: 100vh;
+    display: flex; flex-direction: column; gap: 16px;
+    padding-block: 20px 32px;
+  }
+
+  .glass {
+    background: var(--glass-fill);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    box-shadow: var(--shadow-glass);
+  }
+
+  /* ---- top nav ---- */
+  .topnav { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; gap: 12px; flex-wrap: wrap; }
+  .topnav-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; text-decoration: none; color: var(--text-0); }
+  .topnav-brand .brand-mark {
+    width: 28px; height: 28px; border-radius: 9px; flex: 0 0 auto;
+    background: linear-gradient(145deg, var(--glow-a), var(--glow-b));
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 11px; letter-spacing: -0.02em; color: white;
+  }
+  .topnav-links { display: flex; gap: 6px; }
+  .topnav-link {
+    padding: 7px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    color: var(--text-1); text-decoration: none; white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .topnav-link:hover { color: var(--text-0); background: var(--glass-fill-strong); }
+  .topnav-link.active { color: white; background: linear-gradient(150deg, var(--glow-a), var(--glow-b)); }
+
+  header.hero { padding: 22px 24px; display: flex; align-items: center; gap: 14px; }
+  .brand-mark {
+    width: 40px; height: 40px; border-radius: 12px; flex: 0 0 auto;
+    background: linear-gradient(145deg, var(--glow-a), var(--glow-b));
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 15px; letter-spacing: -0.02em; color: white;
+    box-shadow: 0 4px 14px rgba(59,91,255,0.35);
+  }
+  .hero h1 { font-size: 18px; margin: 0 0 3px; font-weight: 700; }
+  .hero p { font-size: 12.5px; color: var(--text-2); margin: 0; }
+
+  section.glass { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+  section h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--text-2); margin: 0; font-weight: 600;
+  }
+
+  /* ---- hardware card ---- */
+  .hw-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .hw-icon {
+    width: 44px; height: 44px; border-radius: 12px; flex: 0 0 auto;
+    background: var(--glass-fill-strong); border: 1px solid var(--glass-border);
+    display: flex; align-items: center; justify-content: center; font-size: 20px;
+  }
+  .hw-name { font-size: 14.5px; font-weight: 600; }
+  .hw-sub { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+  .hw-detail { flex: 1; min-width: 180px; }
+  .vram-bar-wrap { flex: 1 1 220px; min-width: 200px; }
+  .vram-label { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-2); margin-bottom: 6px; }
+  .vram-track { height: 8px; border-radius: 5px; background: var(--glass-fill-strong); border: 1px solid var(--glass-border); overflow: hidden; }
+  .vram-fill { height: 100%; border-radius: 5px; background: linear-gradient(90deg, var(--glow-c), var(--accent)); transition: width 0.5s ease; width: 0%; }
+
+  /* ---- model list ---- */
+  .model-list { display: flex; flex-direction: column; gap: 10px; }
+  .model-card {
+    display: flex; align-items: center; gap: 14px;
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    background: var(--glass-fill-strong);
+    border: 1px solid var(--glass-border);
+    transition: border-color 0.15s ease;
+  }
+  .model-card.recommended { border-color: rgba(144,170,255,0.45); background: linear-gradient(150deg, rgba(111,146,255,0.14), rgba(122,77,255,0.10)); }
+  .model-info { flex: 1; min-width: 0; }
+  .model-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .model-name { font-size: 13.5px; font-weight: 600; }
+  .badge {
+    font-size: 10px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.03em;
+  }
+  .badge.recommended { background: rgba(144,170,255,0.22); color: #c7d3ff; border: 1px solid rgba(144,170,255,0.4); }
+  .badge.comfortable { background: rgba(53,211,153,0.16); color: var(--good); border: 1px solid rgba(53,211,153,0.3); }
+  .badge.tight { background: rgba(255,180,84,0.16); color: var(--warn); border: 1px solid rgba(255,180,84,0.3); }
+  .badge.too_large { background: rgba(255,107,107,0.14); color: var(--bad); border: 1px solid rgba(255,107,107,0.28); }
+  .badge.verified { background: rgba(53,211,153,0.20); color: var(--good); border: 1px solid rgba(53,211,153,0.4); }
+  .badge.unknown { background: var(--glass-fill-strong); color: var(--text-2); border: 1px solid var(--glass-border); }
+
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-2); flex: 0 0 auto; }
+  .dot.ok { background: var(--good); box-shadow: 0 0 0 4px rgba(53,211,153,0.18); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px rgba(255,180,84,0.18); animation: pulse 1.4s ease-in-out infinite; }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 0 4px rgba(255,107,107,0.18); }
+
+  section.running-banner {
+    /* element-qualified so this matches section.glass's specificity (0,0,1,1) instead of
+       losing to it as plain .running-banner (0,0,1,0) would -- confirmed via
+       getComputedStyle that the unqualified version left display:flex permanently on,
+       "visible" class or not. Declared after section.glass, so equal specificity + later
+       source order correctly wins here. */
+    display: none;
+    padding: 16px 20px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    border-color: rgba(53,211,153,0.30);
+    background: linear-gradient(150deg, rgba(53,211,153,0.10), rgba(111,146,255,0.06));
+  }
+  .running-banner.visible { display: flex; }
+  .running-info { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .running-title { font-size: 13.5px; font-weight: 600; }
+  .running-sub { font-size: 11.5px; color: var(--text-2); margin-top: 2px; }
+  .running-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+  .model-note { font-size: 11.5px; color: var(--text-2); margin-top: 4px; line-height: 1.4; }
+  .model-size { font-size: 11px; color: var(--text-2); margin-top: 4px; }
+
+  .cmd-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .cmd-box {
+    flex: 1 1 auto; min-width: 0; overflow-x: auto; white-space: pre;
+    background: rgba(0,0,0,0.35); border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm); padding: 7px 10px; font-size: 11px; color: var(--text-1);
+  }
+  .copy-btn { padding: 7px 12px; font-size: 11.5px; }
+
+  .btn {
+    flex: 0 0 auto;
+    padding: 9px 16px;
+    border-radius: var(--radius-sm);
+    font-size: 12.5px; font-weight: 600;
+    border: 1px solid rgba(144,170,255,0.35);
+    background: linear-gradient(150deg, var(--glow-a), var(--glow-b));
+    color: white; cursor: pointer;
+    transition: filter 0.12s ease, transform 0.12s ease, opacity 0.12s ease;
+    white-space: nowrap;
+  }
+  .btn:hover { filter: brightness(1.12); }
+  .btn:active { transform: scale(0.97); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; }
+  .btn.ghost {
+    background: var(--glass-fill-strong); color: var(--text-1);
+    border: 1px solid var(--glass-border);
+  }
+  .btn.ghost:hover { color: var(--text-0); border-color: var(--glass-border-strong); }
+  .btn.danger { background: rgba(255,107,107,0.14); color: var(--bad); border: 1px solid rgba(255,107,107,0.3); }
+  .btn.danger:hover { background: rgba(255,107,107,0.22); }
+  .model-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+
+  /* ---- filter chips ---- */
+  .filter-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: -4px; }
+  .filter-chip {
+    padding: 6px 13px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: var(--glass-fill-strong); border: 1px solid var(--glass-border);
+    color: var(--text-1); cursor: pointer; transition: background 0.15s, color 0.15s;
+  }
+  .filter-chip:hover { color: var(--text-0); }
+  .filter-chip.active { color: white; background: linear-gradient(150deg, var(--glow-a), var(--glow-b)); border-color: transparent; }
+
+  /* ---- progress panel ---- */
+  .progress-panel { display: none; flex-direction: column; gap: 10px; }
+  .progress-panel.open { display: flex; }
+  .progress-step { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-2); }
+  .progress-step.active { color: var(--text-0); }
+  .progress-step.done { color: var(--good); }
+  .step-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--glass-border-strong); flex: 0 0 auto; }
+  .progress-step.active .step-dot { background: var(--warn); animation: pulse 1.4s ease-in-out infinite; }
+  .progress-step.done .step-dot { background: var(--good); }
+  .progress-step.error .step-dot { background: var(--bad); }
+  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.4; } }
+  .dl-progress { display: none; flex-direction: column; gap: 5px; padding-left: 18px; }
+  .dl-progress.visible { display: flex; }
+  .dl-progress-track { height: 6px; border-radius: 4px; background: var(--glass-fill-strong); border: 1px solid var(--glass-border); overflow: hidden; }
+  .dl-progress-fill { height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--glow-a), var(--accent-strong)); width: 0%; transition: width 0.3s ease; }
+  .dl-progress-label { font-size: 10.5px; color: var(--text-2); }
+
+  .log-box {
+    background: rgba(0,0,0,0.35);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    font-size: 11px;
+    color: var(--text-2);
+    max-height: 120px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+
+  .empty-note { font-size: 12px; color: var(--text-2); text-align: center; padding: 10px; }
+  .section-lede { font-size: 12px; color: var(--text-2); margin: -6px 0 0; }
+  .search-row { display: flex; gap: 8px; }
+  .search-row input {
+    flex: 1; background: var(--glass-fill-strong); border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm); color: var(--text-0); font: inherit; font-size: 13px;
+    padding: 9px 12px;
+  }
+  .search-row input::placeholder { color: var(--text-2); }
+
+  @media (max-width: 480px) {
+    .model-card { flex-direction: column; align-items: stretch; }
+    .btn { width: 100%; }
+  }
+</style>
+</head>
+<body>
+
+<div class="glow-field"><span class="g3"></span></div>
+
+<div class="app">
+  <nav class="topnav glass">
+    <a href="search.html" class="topnav-brand"><span class="brand-mark">FTx</span> FreeToken_XPU</a>
+    <div class="topnav-links">
+      <a href="search.html" class="topnav-link active">Search</a>
+      <a href="benchmark.html" class="topnav-link">Benchmark</a>
+      <a href="chat.html" class="topnav-link">Chat</a>
+    </div>
+  </nav>
+
+  <header class="hero glass">
+    <div class="brand-mark">FTx</div>
+    <div>
+      <h1>Find a model</h1>
+      <p>Sized to what your hardware can actually run, download it, and start chatting.</p>
+    </div>
+  </header>
+
+  <section class="glass" id="hwSection">
+    <h2>Detected hardware</h2>
+    <div class="hw-row" id="hwRow">
+      <div class="hw-icon">🖥️</div>
+      <div class="hw-detail">
+        <div class="hw-name" id="hwName">Checking…</div>
+        <div class="hw-sub mono" id="hwSub">&nbsp;</div>
+      </div>
+      <div class="vram-bar-wrap">
+        <div class="vram-label"><span>VRAM in use</span><span class="mono" id="vramText">&mdash;</span></div>
+        <div class="vram-track"><div class="vram-fill" id="vramFill"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="glass running-banner" id="runningBanner">
+    <div class="running-info">
+      <span class="dot" id="runningDot"></span>
+      <div>
+        <div class="running-title" id="runningTitle">Currently running: <span id="runningModelId" class="mono"></span></div>
+        <div class="running-sub" id="runningSub">A model is already loaded and serving.</div>
+      </div>
+    </div>
+    <div class="running-actions">
+      <button class="btn" id="openChatBtn">Open chat</button>
+      <button class="btn ghost" id="unloadBtn">Unload model</button>
+    </div>
+  </section>
+
+  <section class="glass" id="modelSection">
+    <h2>Recommended models</h2>
+    <p class="section-lede">Sized to what your detected hardware can actually run &mdash; not just what exists.
+      No numbers yet? <a href="benchmark.html" style="color:#c7d3ff;">Run a benchmark</a> for a measured fit
+      instead of an estimate.</p>
+    <div class="filter-row" id="filterRow">
+      <button class="filter-chip active" data-filter="all">All</button>
+      <button class="filter-chip" data-filter="comfortable">Comfortable</button>
+      <button class="filter-chip" data-filter="tight">Tight</button>
+      <button class="filter-chip" data-filter="too_large">Too large</button>
+      <button class="filter-chip" data-filter="verified">Verified working</button>
+    </div>
+    <div class="model-list" id="modelList">
+      <div class="empty-note">Loading recommendations…</div>
+    </div>
+  </section>
+
+  <section class="glass" id="moeSection">
+    <h2>MoE models <span class="badge unknown">experimental</span></h2>
+    <p class="section-lede">Large mixture-of-experts models that won't fit fully in this GPU's VRAM. Run as-is
+      (plain defaults) or <a href="benchmark.html" style="color:#c7d3ff;">find this hardware's optimal settings</a>
+      first &mdash; per model, since the right CPU-offload configuration depends on the model's own shape.</p>
+    <div class="model-list" id="moeModelList"></div>
+  </section>
+
+  <section class="glass" id="searchSection">
+    <h2>Search Hugging Face</h2>
+    <div class="search-row">
+      <input type="text" id="searchInput" placeholder="e.g. qwen, llama, phi&hellip;" spellcheck="false">
+      <button class="btn ghost" id="searchBtn">Search</button>
+    </div>
+    <div class="model-list" id="searchResults"></div>
+  </section>
+
+  <section class="glass progress-panel" id="progressPanel">
+    <h2>Getting <span id="progressModelName"></span> ready</h2>
+    <div class="progress-step" id="stepDownload"><span class="step-dot"></span><span>Downloading checkpoint from Hugging Face</span></div>
+    <div class="dl-progress" id="dlProgress">
+      <div class="dl-progress-track"><div class="dl-progress-fill" id="dlProgressFill"></div></div>
+      <div class="dl-progress-label mono" id="dlProgressLabel"></div>
+    </div>
+    <div class="progress-step" id="stepLaunch"><span class="step-dot"></span><span>Starting <code>ft serve</code> on the Intel XPU</span></div>
+    <div class="progress-step" id="stepReady"><span class="step-dot"></span><span>Warming up Triton kernels &amp; ready to chat</span></div>
+    <div class="log-box mono" id="logBox"></div>
+    <button class="btn ghost" id="cancelBtn" style="align-self:flex-start;">Back to models</button>
+  </section>
+</div>
+
+<script src="common.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var verifiedMap = {}; // model id -> verified-models.json entry, loaded before rendering any list
+  var cachedMap = {}; // model id -> {path, size_gb}, for models already on disk
+  var recommendationsCache = []; // last /api/recommendations response
+  var currentFilter = "all";
+  var currentDownloadJobId = null;
+
+  var els = {
+    modelList: document.getElementById("modelList"),
+    filterRow: document.getElementById("filterRow"),
+    moeModelList: document.getElementById("moeModelList"),
+    progressPanel: document.getElementById("progressPanel"),
+    progressModelName: document.getElementById("progressModelName"),
+    stepDownload: document.getElementById("stepDownload"),
+    dlProgress: document.getElementById("dlProgress"),
+    dlProgressFill: document.getElementById("dlProgressFill"),
+    dlProgressLabel: document.getElementById("dlProgressLabel"),
+    stepLaunch: document.getElementById("stepLaunch"),
+    stepReady: document.getElementById("stepReady"),
+    logBox: document.getElementById("logBox"),
+    cancelBtn: document.getElementById("cancelBtn"),
+    hwSection: document.getElementById("hwSection"),
+    modelSection: document.getElementById("modelSection"),
+    moeSection: document.getElementById("moeSection"),
+    searchSection: document.getElementById("searchSection"),
+    searchInput: document.getElementById("searchInput"),
+    searchBtn: document.getElementById("searchBtn"),
+    searchResults: document.getElementById("searchResults"),
+  };
+
+  async function loadVerified() {
+    try {
+      var res = await fetch(API + "/api/verified");
+      var data = await res.json();
+      var map = {};
+      (data.models || []).forEach(function (e) { map[e.id] = e; });
+      verifiedMap = map;
+    } catch (err) {
+      verifiedMap = {}; // best-effort -- absence of the badge is fine, a crash isn't
+    }
+  }
+
+  async function loadCached() {
+    try {
+      var res = await fetch(API + "/api/cached");
+      var data = await res.json();
+      cachedMap = data.models || {};
+    } catch (err) {
+      cachedMap = {};
+    }
+  }
+
+  function applyFilter(models) {
+    if (currentFilter === "all") return models;
+    if (currentFilter === "verified") return models.filter(function (m) { return verifiedMap[m.id]; });
+    return models.filter(function (m) { return m.fit === currentFilter; });
+  }
+
+  async function loadRecommendations() {
+    try {
+      var res = await fetch(API + "/api/recommendations");
+      var data = await res.json();
+      recommendationsCache = data.models || [];
+      renderModels(applyFilter(recommendationsCache), els.modelList);
+    } catch (err) {
+      els.modelList.innerHTML = "";
+      var note = document.createElement("div");
+      note.className = "empty-note";
+      note.textContent = "Could not load recommendations: " + err;
+      els.modelList.appendChild(note);
+    }
+  }
+
+  els.filterRow.addEventListener("click", function (e) {
+    var chip = e.target.closest(".filter-chip");
+    if (!chip) return;
+    currentFilter = chip.dataset.filter;
+    Array.from(els.filterRow.children).forEach(function (c) { c.classList.toggle("active", c === chip); });
+    var filtered = applyFilter(recommendationsCache);
+    renderModels(filtered, els.modelList);
+    if (!filtered.length) {
+      els.modelList.innerHTML = '<div class="empty-note">No catalog models match this filter.</div>';
+    }
+  });
+
+  async function runSearch() {
+    var q = els.searchInput.value.trim();
+    if (!q) return;
+    await Promise.all([loadVerified(), loadCached()]); // refresh in case state changed since page load
+    els.searchResults.innerHTML = "";
+    var note = document.createElement("div");
+    note.className = "empty-note";
+    note.textContent = "Searching…";
+    els.searchResults.appendChild(note);
+    try {
+      var res = await fetch(API + "/api/search?q=" + encodeURIComponent(q));
+      var data = await res.json();
+      if (data.error) throw new Error(data.error);
+      renderModels(data.models || [], els.searchResults, true);
+      if (!data.models || !data.models.length) {
+        els.searchResults.innerHTML = '<div class="empty-note">No text-generation models matched.</div>';
+      }
+    } catch (err) {
+      els.searchResults.innerHTML = '<div class="empty-note">Search failed: ' + err.message + '</div>';
+    }
+  }
+
+  function renderModels(models, target, isSearchResult) {
+    target.innerHTML = "";
+    models.forEach(function (m) {
+      var card = document.createElement("div");
+      card.className = "model-card" + (m.recommended ? " recommended" : "");
+
+      var info = document.createElement("div");
+      info.className = "model-info";
+
+      var nameRow = document.createElement("div");
+      nameRow.className = "model-name-row";
+      var name = document.createElement("span");
+      name.className = "model-name";
+      name.textContent = m.label;
+      nameRow.appendChild(name);
+      if (m.recommended) {
+        var rb = document.createElement("span");
+        rb.className = "badge recommended";
+        rb.textContent = "Recommended";
+        nameRow.appendChild(rb);
+      }
+      var verified = verifiedMap[m.id];
+      var fb = document.createElement("span");
+      if (verified) {
+        fb.className = "badge verified";
+        fb.textContent = "Verified working";
+      } else {
+        fb.className = "badge " + m.fit;
+        fb.textContent = fitLabel(m.fit);
+      }
+      nameRow.appendChild(fb);
+      info.appendChild(nameRow);
+
+      if (m.note) {
+        var note = document.createElement("div");
+        note.className = "model-note";
+        note.textContent = m.note;
+        info.appendChild(note);
+      }
+
+      var size = document.createElement("div");
+      size.className = "model-size mono";
+      if (verified) {
+        size.textContent = "~" + verified.weights_gb + " GB (measured) · confirmed on " +
+          (verified.gpu || "a tested GPU") + " · " + verified.verified_at.slice(0, 10);
+      } else if (m.weights_gb != null) {
+        size.textContent = "~" + m.weights_gb + " GB (bf16)";
+      } else if (isSearchResult) {
+        size.textContent = m.id + (m.downloads != null ? " · " + m.downloads.toLocaleString() + " downloads" : "");
+      }
+      if (m.tok_s != null) {
+        size.textContent += " · " + m.tok_s + " tok/s decode (benchmarked on your GPU)";
+      }
+      info.appendChild(size);
+
+      if (m.command) {
+        var cmdRow = document.createElement("div");
+        cmdRow.className = "cmd-row";
+        var cmdBox = document.createElement("code");
+        cmdBox.className = "cmd-box mono";
+        cmdBox.textContent = m.command;
+        var copyBtn = document.createElement("button");
+        copyBtn.className = "btn ghost copy-btn";
+        copyBtn.textContent = "Copy command";
+        copyBtn.addEventListener("click", function () { copyToClipboard(m.command, copyBtn); });
+        cmdRow.appendChild(cmdBox);
+        cmdRow.appendChild(copyBtn);
+        info.appendChild(cmdRow);
+      }
+
+      var cached = cachedMap[m.id];
+      var actions = document.createElement("div");
+      actions.className = "model-actions";
+
+      if (cached) {
+        var openBtn = document.createElement("button");
+        openBtn.className = "btn";
+        openBtn.textContent = "Open chat";
+        openBtn.addEventListener("click", function () { openCachedModel(m, cached); });
+        actions.appendChild(openBtn);
+
+        var delBtn = document.createElement("button");
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete model";
+        delBtn.addEventListener("click", function () { deleteModel(m); });
+        actions.appendChild(delBtn);
+      } else {
+        var btn = document.createElement("button");
+        btn.className = "btn";
+        btn.textContent = "Download & Chat";
+        btn.disabled = !verified && m.fit === "too_large";
+        btn.addEventListener("click", function () { startFlow(m); });
+        actions.appendChild(btn);
+      }
+
+      card.appendChild(info);
+      card.appendChild(actions);
+      target.appendChild(card);
+    });
+  }
+
+  async function loadMoeModels() {
+    try {
+      var res = await fetch(API + "/api/moe_models");
+      var data = await res.json();
+      renderMoeModels(data.models || []);
+    } catch (err) {
+      els.moeModelList.innerHTML = '<div class="empty-note">Could not load MoE models: ' + err + '</div>';
+    }
+  }
+
+  function renderMoeModels(models) {
+    els.moeModelList.innerHTML = "";
+    models.forEach(function (m) {
+      var card = document.createElement("div");
+      card.className = "model-card";
+
+      var info = document.createElement("div");
+      info.className = "model-info";
+
+      var nameRow = document.createElement("div");
+      nameRow.className = "model-name-row";
+      var name = document.createElement("span");
+      name.className = "model-name";
+      name.textContent = m.label;
+      nameRow.appendChild(name);
+      var badge = document.createElement("span");
+      if (m.optimal) {
+        badge.className = "badge " + (m.optimal.fits_host_ram === false ? "too_large" : "comfortable");
+        badge.textContent = m.optimal.fits_host_ram === false ? "won't fit as-is" : "optimized";
+      } else {
+        badge.className = "badge unknown";
+        badge.textContent = "not benchmarked";
+      }
+      nameRow.appendChild(badge);
+      info.appendChild(nameRow);
+
+      var note = document.createElement("div");
+      note.className = "model-note";
+      note.textContent = m.note;
+      info.appendChild(note);
+
+      var size = document.createElement("div");
+      size.className = "model-size mono";
+      size.textContent = "~" + m.weights_gb + " GB experts (bf16)";
+      if (m.optimal) {
+        var threadIdx = m.optimal.extra_args.indexOf("--moe-cpu-threads");
+        size.textContent += " · " + m.optimal.decode_tok_s + " tok/s decode at " +
+          (threadIdx >= 0 ? m.optimal.extra_args[threadIdx + 1] + " CPU threads" : "its found settings") +
+          " (small-scale sweep, this model's real architecture)";
+      }
+      info.appendChild(size);
+
+      if (m.optimal && m.optimal.fits_host_ram === false) {
+        var warn = document.createElement("div");
+        warn.className = "model-note";
+        warn.style.color = "var(--bad)";
+        warn.textContent = "~" + m.optimal.expert_weights_gb + " GB of expert weights won't fit in this " +
+          "machine's free host RAM -- downloading and running this model isn't expected to work here.";
+        info.appendChild(warn);
+      }
+
+      var cmdRow = document.createElement("div");
+      cmdRow.className = "cmd-row";
+      var cmdBox = document.createElement("code");
+      cmdBox.className = "cmd-box mono";
+      cmdBox.textContent = m.command;
+      var copyBtn = document.createElement("button");
+      copyBtn.className = "btn ghost copy-btn";
+      copyBtn.textContent = "Copy command";
+      copyBtn.addEventListener("click", function () { copyToClipboard(m.command, copyBtn); });
+      cmdRow.appendChild(cmdBox);
+      cmdRow.appendChild(copyBtn);
+      info.appendChild(cmdRow);
+
+      var actions = document.createElement("div");
+      actions.className = "model-actions";
+
+      var cached = cachedMap[m.id];
+      var launchBtn = document.createElement("button");
+      launchBtn.className = "btn";
+      launchBtn.textContent = cached ? "Open chat" : "Run as-is / with optimal settings";
+      launchBtn.disabled = !!(m.optimal && m.optimal.fits_host_ram === false);
+      launchBtn.addEventListener("click", function () {
+        if (cached) openCachedModel(m, cached); else startFlow(m);
+      });
+      actions.appendChild(launchBtn);
+
+      if (cached) {
+        var delBtn = document.createElement("button");
+        delBtn.className = "btn danger";
+        delBtn.textContent = "Delete model";
+        delBtn.addEventListener("click", function () { deleteModel(m); });
+        actions.appendChild(delBtn);
+      }
+
+      card.appendChild(info);
+      card.appendChild(actions);
+      els.moeModelList.appendChild(card);
+    });
+  }
+
+  function setStep(el, state) {
+    el.className = "progress-step" + (state ? " " + state : "");
+  }
+
+  function log(line) {
+    els.logBox.textContent += line + "\n";
+    els.logBox.scrollTop = els.logBox.scrollHeight;
+  }
+
+  async function startFlow(model) {
+    els.hwSection.style.display = "none";
+    els.modelSection.style.display = "none";
+    els.moeSection.style.display = "none";
+    els.searchSection.style.display = "none";
+    els.progressPanel.classList.add("open");
+    els.progressModelName.textContent = model.label;
+    els.logBox.textContent = "";
+    setStep(els.stepDownload, "active");
+    setStep(els.stepLaunch, "");
+    setStep(els.stepReady, "");
+    els.dlProgress.classList.add("visible");
+    els.dlProgressFill.style.width = "0%";
+    els.dlProgressLabel.textContent = "";
+
+    currentDownloadJobId = null;
+    els.cancelBtn.textContent = "Cancel download";
+
+    try {
+      var dl = await fetch(API + "/api/download", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id }),
+      }).then(function (r) { return r.json(); });
+      currentDownloadJobId = dl.job_id;
+
+      var modelPath = null;
+      var wasCancelled = false;
+      log("Downloading " + model.id + " …");
+      while (true) {
+        await sleep(700);
+        var status = await fetch(API + "/api/download/" + dl.job_id).then(function (r) { return r.json(); });
+        if (status.status === "error") throw new Error(status.error || "download failed");
+        if (status.status === "cancelled") { wasCancelled = true; break; }
+        if (status.total_bytes) {
+          var pct = Math.min(100, (status.downloaded_bytes / status.total_bytes) * 100);
+          els.dlProgressFill.style.width = pct.toFixed(1) + "%";
+          var gbDone = (status.downloaded_bytes / (1 << 30)).toFixed(2);
+          var gbTotal = (status.total_bytes / (1 << 30)).toFixed(2);
+          els.dlProgressLabel.textContent = gbDone + " / " + gbTotal + " GB" +
+            (status.current_file ? "  ·  " + status.current_file : "") +
+            "  (" + (status.done_files || 0) + "/" + status.total_files + " files)";
+        }
+        if (status.status === "done") { modelPath = status.path; break; }
+      }
+      currentDownloadJobId = null;
+      if (wasCancelled) {
+        log("Download cancelled.");
+        showModelPicker();
+        return;
+      }
+      els.cancelBtn.textContent = "Back to models";
+      els.dlProgressFill.style.width = "100%";
+      els.dlProgress.classList.remove("visible");
+      setStep(els.stepDownload, "done");
+      log("Download complete: " + modelPath);
+
+      setStep(els.stepLaunch, "active");
+      log("Starting ft serve…");
+      await fetch(API + "/api/launch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id, model_path: modelPath }),
+      });
+
+      setStep(els.stepLaunch, "done");
+      setStep(els.stepReady, "active");
+
+      var lastLogLen = 0;
+      while (true) {
+        await sleep(1000);
+        var ls = await fetch(API + "/api/launch/status").then(function (r) { return r.json(); });
+        var tail = ls.log_tail || [];
+        for (var i = lastLogLen; i < tail.length; i++) log(tail[i]);
+        lastLogLen = tail.length;
+        if (ls.status === "ready") break;
+        if (ls.status === "error") throw new Error("ft serve failed to start -- see log above");
+      }
+      setStep(els.stepReady, "done");
+      log("Ready. Opening chat…");
+      await sleep(500);
+      window.location.href = "chat.html";
+    } catch (err) {
+      currentDownloadJobId = null;
+      els.cancelBtn.textContent = "Back to models";
+      log("ERROR: " + err.message);
+      els.dlProgress.classList.remove("visible");
+      var failing = els.stepReady.classList.contains("active") ? els.stepReady
+        : (els.stepLaunch.classList.contains("active") ? els.stepLaunch : els.stepDownload);
+      setStep(failing, "error");
+    }
+  }
+
+  async function openCachedModel(model, cached) {
+    els.hwSection.style.display = "none";
+    els.modelSection.style.display = "none";
+    els.moeSection.style.display = "none";
+    els.searchSection.style.display = "none";
+    els.progressPanel.classList.add("open");
+    els.progressModelName.textContent = model.label;
+    els.logBox.textContent = "";
+    setStep(els.stepDownload, "done");
+    setStep(els.stepLaunch, "active");
+    setStep(els.stepReady, "");
+    els.dlProgress.classList.remove("visible");
+    els.cancelBtn.textContent = "Back to models";
+
+    try {
+      log("Model already downloaded: " + cached.path);
+      log("Starting ft serve…");
+      await fetch(API + "/api/launch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id, model_path: cached.path }),
+      });
+
+      setStep(els.stepLaunch, "done");
+      setStep(els.stepReady, "active");
+
+      var lastLogLen = 0;
+      while (true) {
+        await sleep(1000);
+        var ls = await fetch(API + "/api/launch/status").then(function (r) { return r.json(); });
+        var tail = ls.log_tail || [];
+        for (var i = lastLogLen; i < tail.length; i++) log(tail[i]);
+        lastLogLen = tail.length;
+        if (ls.status === "ready") break;
+        if (ls.status === "error") throw new Error("ft serve failed to start -- see log above");
+      }
+      setStep(els.stepReady, "done");
+      log("Ready. Opening chat…");
+      await sleep(500);
+      window.location.href = "chat.html";
+    } catch (err) {
+      log("ERROR: " + err.message);
+      var failing = els.stepReady.classList.contains("active") ? els.stepReady : els.stepLaunch;
+      setStep(failing, "error");
+    }
+  }
+
+  async function deleteModel(model) {
+    if (!window.confirm("Delete " + model.label + " from local disk? You'll need to re-download it to use it again.")) {
+      return;
+    }
+    try {
+      await fetch(API + "/api/delete_model", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id }),
+      });
+    } catch (err) { /* best-effort -- the refresh below reflects the true state either way */ }
+    await loadCached();
+    await loadRecommendations();
+    await loadMoeModels();
+    if (els.searchResults.children.length) runSearch();
+  }
+
+  function showModelPicker() {
+    els.progressPanel.classList.remove("open");
+    els.dlProgress.classList.remove("visible");
+    els.hwSection.style.display = "";
+    els.modelSection.style.display = "";
+    els.moeSection.style.display = "";
+    els.searchSection.style.display = "";
+    checkRunning();
+  }
+
+  els.cancelBtn.addEventListener("click", async function () {
+    if (currentDownloadJobId) {
+      var jobToCancel = currentDownloadJobId;
+      currentDownloadJobId = null;
+      try { await fetch(API + "/api/download/" + jobToCancel + "/cancel", { method: "POST" }); } catch (e) {}
+    }
+    showModelPicker();
+  });
+
+  els.searchBtn.addEventListener("click", runSearch);
+  els.searchInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); runSearch(); }
+  });
+
+  wireRunningBanner();
+  loadHardware();
+  Promise.all([loadVerified(), loadCached()]).then(function () {
+    loadRecommendations();
+    loadMoeModels();
+  });
+  checkRunning();
+  setInterval(checkRunning, 3000);
+})();
+</script>
+
+</body>
+</html>

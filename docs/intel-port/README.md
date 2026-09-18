@@ -1203,3 +1203,45 @@ download of a checkpoint it already knows can't run here. Deliberately not
 attempted: actually downloading and serving the real 58GB checkpoint end to
 end -- this machine's own free RAM rules it out, which is itself the
 correct, honest result of this milestone's own check, not a gap in it.
+
+## Milestone 10 -- DONE: split the landing page into three, plus a real bug fix
+
+Everything (hardware, benchmark, sweep, MoE settings, recommendations,
+search, chat launch) had accumulated onto one `index.html`. Split into three
+pages linked by a shared nav bar:
+
+- **`benchmark.html`** -- hardware detection, the dense-model benchmark (with
+  the reasoning report now embedded inline via an `<iframe>` toggle instead
+  of only a separate tab), the CPU-offload sweep, and "Find optimal
+  settings" per MoE model. Measurement only, no launching.
+- **`search.html`** -- the recommended-models catalog (now filterable by fit
+  via a chip row: All/Comfortable/Tight/Too large/Verified), Hugging Face
+  search, the MoE model list (with the actual launch buttons this time), and
+  the download/launch flow. `index.html` is now a redirect stub to this
+  page.
+- **`chat.html`** -- unchanged except for the added nav bar.
+
+`common.js` holds the hardware-card and running-banner logic shared between
+`benchmark.html` and `search.html` (both use identical element ids for that
+markup, so the same functions work unmodified on either page) -- avoids
+maintaining two copies of `loadHardware()`/`checkRunning()` that could drift.
+
+**Found and fixed a real, pre-existing bug while doing this**, not
+introduced by the split: the running-status banner's `display:none`/`flex`
+toggle never actually worked. `section.glass { display: flex; }` (element +
+class, specificity 0-0-1-1) always beat the intended `.running-banner {
+display: none; }` (class only, 0-0-1-0), so the banner's computed `display`
+was `flex` regardless of whether `.visible` was applied -- confirmed via
+`getComputedStyle` before and after the fix. It had silently been rendering
+"Currently running" any time the section existed in the DOM since the
+banner was first built (Milestone 5-era), just never definitively verified
+at the "should be hidden" end of that check. Fixed by qualifying the
+selector as `section.running-banner` (matches `section.glass`'s specificity,
+declared later in the stylesheet so it wins the tie) in both pages that use
+this markup.
+
+Re-ran the dense benchmark, the CPU-offload sweep, and confirmed the
+persisted MoE optimal-settings result all render correctly on the new pages,
+and that `search.html` immediately reflects numbers `benchmark.html` just
+produced (same backend, no page-specific state) -- verified for real in the
+browser, not just by reading the split code.
