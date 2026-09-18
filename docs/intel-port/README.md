@@ -1245,3 +1245,65 @@ persisted MoE optimal-settings result all render correctly on the new pages,
 and that `search.html` immediately reflects numbers `benchmark.html` just
 produced (same backend, no page-specific state) -- verified for real in the
 browser, not just by reading the split code.
+
+## Milestone 11 -- DONE: flag unsupported architectures before download, add a real second MoE model
+
+A real download attempt (`microsoft/Phi-tiny-MoE-instruct`, found via the
+Search page's Hugging Face search, not the curated catalog) failed with
+`ValueError: Model architecture PhiMoEForCausalLM not supported` -- a
+correct engine error (this fork doesn't register that architecture at all),
+but one only discoverable after a real download and a failed `ft serve`
+launch. Two fixes:
+
+**Search results now flag unsupported architectures before download.**
+`search_hub_models()` passes `expand=["config"]` to `HfApi.list_models()`,
+which returns each result's declared `architectures` in the *same* list
+call -- no per-model `config.json` fetch needed. Checked against
+`supported_architectures()`, which imports `freetoken.models.register`'s
+own `_MODEL_REGISTRY` live (not a hardcoded copy that could drift as new
+architectures land) -- the exact same lookup the engine itself does at load
+time, not a guess. An unsupported result gets a red warning line and its
+launch button disabled and relabeled "Unsupported architecture" -- checked
+for both the not-yet-downloaded and already-cached cases (the second one
+was missed on the first pass: a model downloaded before this fix existed
+would show a working "Open chat" button that's just as doomed as
+"Download & Chat" would have been -- fixed to disable both, while leaving
+"Delete model" enabled so a wasted download like the one that triggered
+this can actually be cleaned up from the UI).
+
+**Added `openai/gpt-oss-20b` to `MOE_MODEL_CATALOG`** as a genuinely
+testable second MoE model, alongside `Qwen3-Coder-30B-A3B-Instruct` (which
+this hardware's 30GB RAM already ruled out in Milestone 9). gpt-oss ships
+natively in MXFP4: real download size ~12.8GB against a similar total
+parameter count that would be ~38GB+ at bf16, and `CpuMoeExecutor` already
+supports `mxfp4_triton` as a first-class format (`_WFMT_IDS`), not just
+bf16. Getting this right needed two real bugs fixed, both found by actually
+running "Find optimal settings" against it, not by reading gpt-oss's config
+in isolation:
+
+- `fetch_moe_shape()` assumed Qwen3-MoE's field names (`moe_intermediate_size`,
+  `num_experts`) unconditionally -- gpt-oss's config uses `intermediate_size`
+  and `num_local_experts` for the same concepts. Now falls back across both.
+- `_estimate_moe_expert_weights_gb()` assumed bf16 (2 bytes/param)
+  unconditionally, which would have overestimated gpt-oss's real RAM need by
+  ~4x and wrongly flagged it as not fitting. Now reads the checkpoint's own
+  `quantization_config.quant_method` and uses ~0.53 bytes/param for a native
+  `mxfp4` checkpoint, bf16 otherwise.
+
+Also fixed, found while double-checking gpt-oss's real file listing: its
+repo ships the same weights three times (root safetensors shards, an
+`original/` reference-format copy, a `metal/` Apple-runtime copy) -- all
+`.safetensors`/`.bin`, so the existing suffix-based download filter
+couldn't tell them apart. `_run_download()` now also skips `original/` and
+`metal/` path prefixes, avoiding a ~2x larger download than necessary for
+this repo (and any other following the same convention).
+
+Verified for real: `Find optimal settings` against `openai/gpt-oss-20b`
+correctly reported ~9.4GB of expert weights (native precision) fitting this
+host's ~33GB free RAM (`fits_host_ram: true` -- Milestone 9's Qwen3-Coder
+entry, by contrast, correctly reports `false`), swept
+`--moe-cpu-threads`, and persisted a working
+`--moe-strategy cpu --moe-cpu-threads 12` command. Also verified the search
+warning end-to-end in the browser for both the not-cached and
+already-cached cases, and confirmed a normal supported search result
+(`Qwen2.5-7B-Instruct`) is unaffected.

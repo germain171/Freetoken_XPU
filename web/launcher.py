@@ -243,6 +243,12 @@ MODEL_CATALOG = [
 # Milestone 9) is how you find out whether one of these actually runs on
 # this machine, and at what real throughput.
 MOE_MODEL_CATALOG = [
+    {"id": "openai/gpt-oss-20b", "label": "GPT-OSS 20B", "weights_gb": 12.8, "is_moe": True,
+     "note": "32 local experts, top-4 routed, 24 layers, native MXFP4 -- the real "
+             "downloadable weight size (~12.8 GB) is far smaller than the bf16 catalog "
+             "entry below despite similar total parameter count, and the CPU executor "
+             "supports mxfp4_triton natively, so this is the more realistically "
+             "testable MoE model here."},
     {"id": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "label": "Qwen3-Coder 30B-A3B Instruct",
      "weights_gb": 58.0, "is_moe": True,
      "note": "128 experts, top-8 routed, 48 layers. Too large for most single-GPU VRAM "
@@ -251,16 +257,37 @@ MOE_MODEL_CATALOG = [
 ]
 
 
+def supported_architectures() -> set[str]:
+    """This fork's actual registered model architectures (freetoken.models.register's
+    private _MODEL_REGISTRY, imported live rather than duplicated here so this can't
+    silently go stale as new architectures land) -- used to warn on a search result
+    before a download, not to guess: a real, current 'ft serve would refuse this'
+    check, the same registry lookup the engine itself does at load time."""
+    from freetoken.models.register import _MODEL_REGISTRY
+
+    return set(_MODEL_REGISTRY.keys())
+
+
 def search_hub_models(query: str, hw: dict) -> list[dict]:
     """Text-generation models on the Hub matching ``query``. No known weight size (the
     Hub's list API doesn't report it), so these carry no fit badge -- only the curated
-    catalog above gets a hardware-fit estimate; search results are launched as-is."""
+    catalog above gets a hardware-fit estimate; search results are launched as-is.
+
+    ``expand=["config"]`` gets each result's declared architecture in the same list
+    call (no per-model config.json fetch needed) -- checked against this fork's real
+    supported-architecture registry so an incompatible model (e.g. PhiMoEForCausalLM,
+    which this engine doesn't register at all) is flagged *before* a multi-GB download,
+    not after `ft serve` fails on it."""
     from huggingface_hub import HfApi
 
     api = HfApi()
-    hits = api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", limit=15)
+    hits = api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", limit=15, expand=["config"])
+    known = supported_architectures()
     out = []
     for m in hits:
+        config = getattr(m, "config", None) or {}
+        architectures = config.get("architectures") or []
+        arch = architectures[0] if architectures else None
         out.append({
             "id": m.id,
             "label": m.id.split("/")[-1],
@@ -269,6 +296,11 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
             "note": None,
             "fit": "unknown",
             "recommended": False,
+            "architecture": arch,
+            # None (not False) when the Hub didn't report an architecture at all --
+            # that's "unknown", not "known unsupported", and shouldn't block a launch
+            # the same heuristic-not-guaranteed way a real incompatibility should.
+            "supported": (arch in known) if arch else None,
         })
     return out
 
@@ -497,6 +529,14 @@ _cancel_events: dict[str, threading.Event] = {}
 
 
 _SKIP_SUFFIXES = (".bin", ".gguf", ".msgpack", ".h5", ".onnx", ".ot")
+# Some repos (e.g. openai/gpt-oss-20b) ship the same weights again under a subdirectory
+# in a different runtime's format (Apple Metal, a "original"/consolidated reference
+# checkpoint) alongside the root-level safetensors shards transformers/this engine
+# actually loads -- same .safetensors suffix, so _SKIP_SUFFIXES alone can't tell them
+# apart. Skipping these prefixes avoids ~doubling the download for no reason (verified
+# against gpt-oss-20b's real file listing: root shards 12.81GB, "original/" duplicate
+# another 12.82GB never read by from_pretrained).
+_SKIP_PATH_PREFIXES = ("original/", "metal/")
 
 
 class _DownloadCancelled(Exception):
@@ -536,6 +576,7 @@ def _run_download(job_id: str, model_id: str) -> None:
         siblings = [
             s for s in info.siblings
             if s.rfilename and not s.rfilename.lower().endswith(_SKIP_SUFFIXES) and "onnx" not in s.rfilename.lower()
+            and not s.rfilename.lower().startswith(_SKIP_PATH_PREFIXES)
         ]
         total_bytes = sum((s.size or 0) for s in siblings)
         with _jobs_lock:
@@ -964,30 +1005,48 @@ def fetch_moe_shape(model_id: str) -> dict:
 
     path = hf_hub_download(model_id, "config.json")
     cfg = json.loads(Path(path).read_text())
+    # Field names vary by family: Qwen3-MoE uses moe_intermediate_size/num_experts,
+    # gpt-oss uses intermediate_size/num_local_experts for the same concepts --
+    # fall back across the variants seen in this fork's supported MoE architectures
+    # rather than assuming one family's naming.
+    num_experts = cfg.get("num_experts", cfg.get("num_local_experts"))
+    if num_experts is None:
+        raise ValueError(f"{model_id}: could not find an expert count in config.json "
+                          f"(looked for num_experts, num_local_experts)")
+    # Checkpoint's own declared quantization, if any -- CpuMoeExecutor natively supports
+    # mxfp4_triton (~4.25 bits/param with block scales) alongside bf16, so a
+    # native-mxfp4 checkpoint (e.g. gpt-oss) needs roughly a quarter the host RAM a bf16
+    # estimate would claim. Anything else (or no quantization_config at all) is treated
+    # as bf16 -- an intentionally conservative default over silently underestimating.
+    quant_method = (cfg.get("quantization_config") or {}).get("quant_method")
+    bytes_per_param = 0.53 if quant_method == "mxfp4" else 2.0
     shape = {
         "hidden_size": cfg["hidden_size"],
-        "moe_intermediate_size": cfg["moe_intermediate_size"],
+        "moe_intermediate_size": cfg.get("moe_intermediate_size", cfg["intermediate_size"]),
         "num_hidden_layers": cfg["num_hidden_layers"],
-        "num_experts": cfg["num_experts"],
+        "num_experts": num_experts,
         "num_experts_per_tok": cfg["num_experts_per_tok"],
         "num_heads": cfg.get("num_attention_heads", 32),
         "num_kv_heads": cfg.get("num_key_value_heads", cfg.get("num_attention_heads", 32)),
         "head_dim": cfg.get("head_dim", cfg["hidden_size"] // cfg.get("num_attention_heads", 32)),
         "vocab_size": cfg.get("vocab_size", 151936),
+        "bytes_per_param": bytes_per_param,
     }
     _moe_shape_cache[model_id] = shape
     return shape
 
 
 def _estimate_moe_expert_weights_gb(shape: dict) -> float:
-    """Approximate total expert-bank size at bf16 across every layer -- gate_up (2 x
+    """Approximate total expert-bank size across every layer -- gate_up (2 x
     moe_intermediate x hidden) + down (hidden x moe_intermediate) per expert, the same
-    ~3 x I x H per-expert rule of thumb the bf16 bank schema uses. This is the number
-    that matters for --moe-strategy cpu, since that's what has to fit in *host RAM*, not
-    VRAM -- deliberately not routed through recommend()'s VRAM-based fit heuristic."""
+    ~3 x I x H per-expert rule of thumb the bank schema uses, at the checkpoint's own
+    native bit-width (bf16 unless it declares a supported lower-precision quantization --
+    see fetch_moe_shape's bytes_per_param). This is the number that matters for
+    --moe-strategy cpu, since that's what has to fit in *host RAM*, not VRAM --
+    deliberately not routed through recommend()'s VRAM-based fit heuristic."""
     per_expert_params = 3 * shape["moe_intermediate_size"] * shape["hidden_size"]
     total_params = shape["num_hidden_layers"] * shape["num_experts"] * per_expert_params
-    return round(total_params * 2 / (1 << 30), 1)
+    return round(total_params * shape.get("bytes_per_param", 2.0) / (1 << 30), 1)
 
 
 def _commit_and_push_optimal(model_id: str) -> str:
@@ -1015,13 +1074,14 @@ def _run_find_optimal(job_id: str, model_id: str) -> None:
     try:
         shape = fetch_moe_shape(model_id)
         expert_weights_gb = _estimate_moe_expert_weights_gb(shape)
+        precision_label = "bf16" if shape.get("bytes_per_param", 2.0) >= 2.0 else "its native quantization"
         host_ram_free_gb = hw.get("host_ram_free_gb")
         fits_host_ram = host_ram_free_gb is not None and expert_weights_gb * 1.1 <= host_ram_free_gb
         with _find_optimal_jobs_lock:
             _find_optimal_jobs[job_id]["log"].append(
                 f"Real shape: {shape['num_hidden_layers']} layers x {shape['num_experts']} experts "
-                f"(top-{shape['num_experts_per_tok']}) -- ~{expert_weights_gb} GB of expert weights at bf16, "
-                f"{'fits' if fits_host_ram else 'does NOT fit'} in this host's "
+                f"(top-{shape['num_experts_per_tok']}) -- ~{expert_weights_gb} GB of expert weights at "
+                f"{precision_label}, {'fits' if fits_host_ram else 'does NOT fit'} in this host's "
                 f"{host_ram_free_gb if host_ram_free_gb is not None else '?'} GB free RAM."
             )
 
