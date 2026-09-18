@@ -2,8 +2,9 @@
 
 This is the practical "how do I run this" guide for this fork's Intel-XPU work.
 For what this fork *is* and isn't, and attribution to the original FreeToken team,
-see the main [README.md](README.md) — that file (and its Citation/Acknowledgment
-sections) is the original FreeToken project's own work and is left untouched.
+see the main [README.md](README.md). The upstream project's own original README
+(including its logo, not reused here) is preserved untouched at
+[Original_readme.md](Original_readme.md).
 For the full technical investigation log (every bug found and fixed, benchmarks,
 open TODOs), see [docs/intel-port/README.md](docs/intel-port/README.md).
 
