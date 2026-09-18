@@ -1,32 +1,32 @@
 {
   "Intel(R) Arc(TM) Pro B60 Graphics": {
     "Qwen/Qwen2.5-0.5B-Instruct": {
-      "decode_tok_s": 36.6,
-      "prefill_tok_s": 5791.4,
+      "decode_tok_s": 38.7,
+      "prefill_tok_s": 5767.3,
       "fit": "comfortable",
       "weights_gb": 1.0,
-      "benchmarked_at": "2026-09-18T12:21:37Z"
+      "benchmarked_at": "2026-09-18T14:56:11Z"
     },
     "Qwen/Qwen2.5-1.5B-Instruct": {
-      "decode_tok_s": 31.8,
-      "prefill_tok_s": 4845.2,
+      "decode_tok_s": 33.7,
+      "prefill_tok_s": 4438.9,
       "fit": "comfortable",
       "weights_gb": 3.1,
-      "benchmarked_at": "2026-09-18T12:21:37Z"
+      "benchmarked_at": "2026-09-18T14:56:11Z"
     },
     "Qwen/Qwen2.5-3B-Instruct": {
-      "decode_tok_s": 25.3,
-      "prefill_tok_s": 3891.3,
+      "decode_tok_s": 26.5,
+      "prefill_tok_s": 3809.9,
       "fit": "comfortable",
       "weights_gb": 6.2,
-      "benchmarked_at": "2026-09-18T12:21:37Z"
+      "benchmarked_at": "2026-09-18T14:56:11Z"
     },
     "Qwen/Qwen2.5-7B-Instruct": {
-      "decode_tok_s": 29.0,
-      "prefill_tok_s": 1925.6,
+      "decode_tok_s": 29.4,
+      "prefill_tok_s": 1963.2,
       "fit": "comfortable",
       "weights_gb": 15.2,
-      "benchmarked_at": "2026-09-18T12:21:37Z"
+      "benchmarked_at": "2026-09-18T14:56:11Z"
     }
   }
 }
