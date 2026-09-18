@@ -1,8 +1,8 @@
 """Python wrapper around the ``_cpu_moe`` C++ executor (--moe-strategy cpu).
 
 Owns the persistent CPU worker pool, the per-batch-size pinned IO buffers, and
-the per-(layer, batch-size) host-func task descriptors. ``decode`` issues the
-whole CUDA-graph-capturable sequence on the current stream:
+the per-(layer, batch-size) host-func task descriptors. On CUDA, ``decode``
+issues the whole CUDA-graph-capturable sequence on the current stream:
 
     D2H (hidden, topk_ids, topk_weights -> pinned)
       -> submit host node (cudaLaunchHostFunc: enqueue MoE task to the pool)
@@ -13,6 +13,15 @@ Buffers and tasks are allocated lazily per batch size. GraphRunner runs an eager
 ``model.forward()`` at each batch size immediately before capturing it, so the
 first (eager) call materializes the stable pinned buffers + task pointers that
 the subsequent capture embeds in its host/memcpy nodes.
+
+Off CUDA (docs/intel-port/README.md, Milestone 7): there is no portable
+equivalent of the memop/host-func stream handshake above (cuStreamWriteValue64
+and cudaLaunchHostFunc are CUDA-driver-only), so ``decode_sync`` instead calls
+the extension's ``run_task`` -- the same "eager (non-graph)" synchronous
+submit+sync pair GraphRunner's warmup call already uses on CUDA, just used for
+every step instead of only the first. Correct, but the CPU compute no longer
+overlaps GPU work between ``decode_submit`` and ``decode_sync`` the way the
+CUDA handshake achieves -- a real perf gap versus CUDA, not a correctness one.
 """
 
 from __future__ import annotations
@@ -573,6 +582,13 @@ class CpuMoeExecutor:
 
         task = self._task_for(layer_id, bs)
         out = torch.empty_like(hidden_states)
+        if self.device.type != "cuda":
+            # No CUDA stream to hang a host node on (docs/intel-port/README.md,
+            # Milestone 7): defer the whole submit+sync to decode_sync's portable
+            # run_task() eager path instead of the memop/host-func handshake below,
+            # which are cudaLaunchHostFunc/cuStreamWriteValue64 -- CUDA-driver-only,
+            # no XPU or generic-device equivalent exists.
+            return (bs, task, out, None)
         slot = self._flag_slots.get((layer_id, bs)) if self._flag_sync else None
         if slot is not None:
             # Front-end memops: done[slot]=0 then ready[slot]=1 (the coordinator's
@@ -591,7 +607,14 @@ class CpuMoeExecutor:
         and return the GPU output tensor. With flag-sync the wait is a front-end stream
         memop on done[slot] (set by the CPU coordinator); otherwise a cudaLaunchHostFunc."""
         bs, task, out, slot = pending
-        if slot is not None:
+        if self.device.type != "cuda":
+            # Eager (non-graph) path: run the task to completion on the CPU pool right
+            # here, on the calling thread -- no CUDA stream involved, so no overlap
+            # with GPU work between submit and sync (that overlap is what the
+            # memop/host-func handshake above buys on CUDA; see decode_submit and
+            # docs/intel-port/README.md, Milestone 7). Correct, just synchronous.
+            self._ext.run_task(task)
+        elif slot is not None:
             # Front-end WAIT(done[slot] >= 1): blocks this stream's later nodes without
             # occupying an SM, so GPU utilization stays truthful during the CPU window.
             self._cpu_moe.memop_sync(

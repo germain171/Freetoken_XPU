@@ -576,6 +576,11 @@ float dot_nvfp4_i8_avx512vnni(const uint8_t* packed, const uint8_t* scale, float
 // probed functionally at startup (memops_probe); anything unsupported (Windows WDDM,
 // vGPU, old drivers) falls back to the cudaLaunchHostFunc path.
 #if defined(_WIN32)
+// NOMINMAX: windows.h's own min/max macros otherwise shadow std::min/std::max for the
+// rest of this translation unit (every later call site becomes a syntax error under
+// MSVC -- this file apparently was never actually compiled on Windows before; see
+// docs/intel-port/README.md, Milestone 7).
+#define NOMINMAX
 #include <windows.h>
 static void* cumemop_dlopen() { return (void*)::LoadLibraryA("nvcuda.dll"); }
 static void* cumemop_dlsym(void* h, const char* n) {

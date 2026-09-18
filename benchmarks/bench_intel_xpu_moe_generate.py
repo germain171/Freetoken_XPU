@@ -10,11 +10,14 @@ depend on how many layers or experts there are, only on real per-expert
 tensor shapes and a real top-8-of-N routing decision, both of which this
 config keeps genuine.
 
---moe-strategy is pinned to "fused" (GPU-resident experts, the exact code
-path kernel/triton/moe_router.py + moe_align.py + fused_moe.py were verified
-on in Milestone 2) -- "auto" would resolve a MoE model to the offload/hybrid
-family by default, which is untested on this backend and a separate,
-larger piece of follow-up work (see docs/intel-port/README.md's TODO list).
+--moe-strategy defaults to "fused" (GPU-resident experts, the exact code path
+kernel/triton/moe_router.py + moe_align.py + fused_moe.py were verified on in
+Milestone 2). --moe-strategy hybrid/offload/cpu exercise the CPU-executor +
+host expert-cache path via its Milestone 7 plain-copy fallback (correctness
+only -- no async CPU/GPU overlap on XPU yet, see docs/intel-port/README.md).
+Don't pass "auto": its GPU-identity/UMA auto-detection helpers (engine.py's
+_profile_gpu/_is_unified_memory_gpu) have no XPU branch yet and will silently
+resolve to whatever their CUDA-only probes default to, not a real decision.
 
 This is a correctness/plumbing check first, a throughput number second: the
 real Qwen3-Coder-30B-A3B-Instruct model (48 layers, 128 experts, Q4_K_M GGUF)
@@ -142,6 +145,12 @@ def main() -> None:
     parser.add_argument("--vocab-size", type=int, default=151936)
     parser.add_argument("--prefill-len", type=int, default=512)
     parser.add_argument("--decode-steps", type=int, default=128)
+    parser.add_argument("--moe-strategy", default="fused",
+                         help="Default 'fused' is the GPU-resident path this script's docstring "
+                              "describes (the only one verified correct/at-speed on Intel XPU so far). "
+                              "'hybrid'/'offload'/'cpu' exercise the CPU-executor/expert-cache plain-copy "
+                              "fallback (docs/intel-port/README.md, Milestone 7) -- correctness-only on "
+                              "XPU right now, no async CPU/GPU overlap.")
     args = parser.parse_args()
 
     from freetoken.core import SamplingParams
@@ -160,7 +169,11 @@ def main() -> None:
 
     llm = LLM(
         model_path=str(model_dir), dtype=torch.bfloat16, cuda_graph_max_bs=0,
-        use_dummy_weight=True, moe_strategy="fused",
+        use_dummy_weight=True, moe_strategy=args.moe_strategy,
+        # offload/hybrid need a sized expert cache (moe_cache_size=0 raises); "cpu" sizes
+        # its own fixed buffer and ignores this, "fused" doesn't use a cache at all -- auto
+        # is a safe default across all four strategies.
+        moe_cache_auto=True,
     )
     print(f"Engine booted on device: {llm.device} -- MoE routing/align/fused-GEMM "
           f"kernels all live on the real forward path now, not just kernel unit tests.")

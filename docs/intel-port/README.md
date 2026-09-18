@@ -800,13 +800,21 @@ don't fit resident on one Arc B60.
   worse, the kind of runaway system-memory pressure hit while chasing the bug above). Kept
   even though it wasn't the actual cause here, since it's cheap, upstream-endorsed, and a
   real safety improvement for any future genuine OOM on this hardware.
-- **The offload/hybrid/cpu MoE strategies are entirely untested on XPU.** Everything in
-  this port so far uses `moe_strategy="fused"` (GPU-resident experts) deliberately -- the
-  `auto` default resolves a MoE model to the offload family, which likely carries its own
-  CUDA-only assumptions (pinned host memory, `flashlib`'s CUDA-oriented kernels used by
-  `moe/offload_cache.py`) that haven't been investigated at all yet. A real Qwen3-Coder-30B-A3B-scale
-  throughput comparison against llama.cpp's number above would need this working, since the
-  full model's expert weights (~58 GB at bf16) don't fit resident on one Arc B60.
+- ~~The offload/hybrid/cpu MoE strategies are entirely untested on XPU~~ **IN PROGRESS,
+  see Milestone 7.** The Python-level device branching is done and two real build bugs got
+  fixed along the way, but it's still blocked on `copy_missing()`'s unconditional zero-copy
+  `fast_index_copy` gather kernel (JIT-compiled CUDA, no portable version exists) -- a
+  genuine next step, not vague follow-up. A real Qwen3-Coder-30B-A3B-scale throughput
+  comparison against llama.cpp's number above would need this working, since the full
+  model's expert weights (~58 GB at bf16) don't fit resident on one Arc B60.
+- **Benchmark a broader range of real-world hardware profiles once Milestone 7 lands** --
+  low-VRAM cards (e.g. 8GB) paired with a strong CPU and fast NVMe, exercising
+  `--moe-strategy offload/hybrid` with some experts CPU-resident instead of every catalog
+  model needing to fit fully in VRAM. Concretely: add CPU core count, host RAM, and NVMe
+  read speed to `web/launcher.py`'s `detect_hardware()`, and a benchmark mode that sweeps
+  `--moe-cpu-layers`/`--moe-cache-size` (or lets `--moe-cache-auto` decide) instead of only
+  ever testing "does it fit fully resident." Blocked on Milestone 7's remaining gap, not
+  useful to start before that's real.
 - **GGUF loading for arbitrary architectures** is itself an open upstream roadmap item
   (issue #79, under Quantization: "GGUF: support GGUF checkpoints and their quantization
   types across model architectures" -- unchecked). If/when that lands, it would let this
@@ -910,3 +918,156 @@ throughput ranging ~25-37 tok/s depending on size, and the headline
 recommendation moved to the largest one (7B) as a result -- exactly the
 "informed by real measurement, not a guess" behavior this milestone set
 out to build.
+
+## Milestone 7 -- IN PROGRESS: porting the MoE CPU-offload/hybrid path to XPU
+
+Motivation: this port's benchmark only ever tested dense models fully
+resident in GPU VRAM (Milestone 6). A real range of consumer hardware --
+e.g. an 8GB card paired with a strong CPU and fast NVMe -- needs
+`--moe-strategy offload`/`hybrid`: some experts stay CPU-resident (or in a
+host-RAM LRU cache) instead of all living in VRAM. That path has never been
+exercised on this backend at all; this milestone scopes and starts that
+port. **Not complete** -- see "Where this stops" below.
+
+### What "offload"/"hybrid" actually depends on
+
+Three CUDA-only pieces, of increasing depth:
+
+1. **`freetoken.kernel._pinned_tensor`** (`kernel/csrc/pinned_tensor.cpp`) --
+   a compiled extension wrapping `cudaHostAlloc`/`cudaHostRegister`/
+   `cudaHostGetDevicePointer`, used for exact-size pinned host allocations
+   and (for the zero-copy path below) mapping a host address to one the GPU
+   can dereference directly.
+2. **`freetoken.kernel._cpu_moe`** (`kernel/csrc/cpu_moe/cpu_moe_ext.cpp`) --
+   the actual CPU expert-GEMV compute (AVX512/scalar, ISA-dispatched), plus
+   a CUDA-driver-specific async handshake so the GPU stream can wait on a
+   CPU-computed result without a host-thread block: either
+   `cuStreamWriteValue64`/`cuStreamWaitValue64` (CUDA driver stream-memory
+   ops, the fast path) or `cudaLaunchHostFunc` (a callback-on-stream node,
+   the fallback path). Neither has a Level-Zero/SYCL or `torch.xpu`
+   equivalent.
+3. **`fast_index_copy`** (`kernel/fast_index_copy.py`, JIT-compiled per call
+   via `tvm_ffi`) -- the zero-copy gather kernel `OffloadMoeCache.
+   copy_missing()` calls, **unconditionally, every decode step**, to pull
+   newly-needed experts from the pinned host bank straight into the GPU
+   slot cache without an explicit copy. This was initially assumed (from
+   static reading) to be a prefill-only overlap optimization with an
+   existing plain-copy fallback elsewhere in `offload_cache.py` -- running
+   the real benchmark (see below) showed that's true for prefill overlap,
+   but `copy_missing()`'s decode-time path has no such fallback and is not
+   optional. It's a real CUDA C++ kernel, JIT-compiled through `nvcc` at
+   runtime, not a Triton kernel -- there is currently no portable version
+   of it at all.
+
+Item 3 is the genuine, unscoped low-level R&D the previous session flagged:
+writing an XPU/SYCL equivalent (or a Triton kernel that can gather from a
+host-mapped pointer, if Triton-XPU's launcher even supports dereferencing
+one) is real systems work, not attempted here.
+
+### What this pass actually did
+
+**Fixed two real, previously-undiscovered environment bugs**, found only by
+trying to build these extensions for the first time on this Windows+XPU
+box (they'd only ever been built on Linux+CUDA before):
+
+- `torch.utils.cpp_extension.CUDA_HOME` is hardcoded to `None` on a `+xpu`
+  torch build (`CUDA_HOME = _find_cuda_home() if (torch.cuda._is_compiled()
+  and torch.version.cuda) else None` -- torch/utils/cpp_extension.py) --
+  regardless of the `CUDA_HOME` env var. No amount of environment setup
+  fixes this; it's baked into the wheel. Worked around, for local
+  experimentation only, by installing the tiny `nvidia-cuda-runtime-cu12` /
+  `nvidia-cuda-nvcc-cu12` PyPI wheels (headers + import libs + a few MB
+  runtime DLL -- no GPU or driver needed) and monkeypatching
+  `cpp_extension.CUDA_HOME` before `setup.py` reads it. **Not a supported
+  build path** -- see "Reproducing the experimental build" below.
+- `kernel/csrc/cpu_moe/cpu_moe_ext.cpp` doesn't compile under MSVC at all:
+  `#include <windows.h>` (added for the `LoadLibraryA("nvcuda.dll")` driver
+  probe) pulls in `windows.h`'s own `min`/`max` macros with no `NOMINMAX`
+  guard, which silently corrupts every later `std::max`/`std::min` call in
+  the translation unit into a syntax error. This file had apparently never
+  actually been compiled on Windows before. Fixed with a one-line
+  `#define NOMINMAX` before the include.
+
+**Ported the Python-level device branching** so what those extensions
+*can* do portably actually gets used on XPU instead of crashing:
+
+- `kernel/pinned.py`: every public function now checks whether the CUDA
+  extension is actually usable (`torch.cuda.is_available()` AND the
+  extension imports) and falls back to plain `torch.empty(...,
+  pin_memory=True)` otherwise -- confirmed working on torch==2.14.0+xpu.
+  This alone fixed a real crash: `CpuMoeExecutor.__init__` calls
+  `alloc_pinned_tensor()` unconditionally for its per-step IO buffers
+  regardless of device, so without this fix construction fails immediately
+  with `ImportError` on any machine where `_pinned_tensor` isn't built (which
+  is every machine that hasn't run a successful `pip install -e .` --
+  itself blocked without this milestone's `CUDA_HOME` workaround).
+- `moe/cpu_executor.py`'s `decode_submit`/`decode_sync`: the CUDA async
+  handshake (memops or `cudaLaunchHostFunc`) is now skipped entirely off
+  CUDA; `decode_sync` instead calls the extension's own `run_task()` --
+  the same synchronous "eager (non-graph)" submit+sync pair the C++ side
+  already exposes for GraphRunner's warmup call, just used for every step.
+  Correct, but no CPU/GPU overlap -- a real perf gap vs. CUDA, not a
+  correctness one.
+- `benchmarks/bench_intel_xpu_moe_generate.py`: added `--moe-strategy` (was
+  hardcoded to `"fused"`) and `moe_cache_auto=True` (offload/hybrid need a
+  sized expert cache; fused doesn't use one) so hybrid/offload are actually
+  reachable for testing.
+- Everything else the earlier static-analysis pass flagged
+  (`offload_cache.py`'s prefill-overlap streams/events, `host_banks.py`'s
+  pin-after-fill, `expert_banks.py`'s pin-banks branches, `fused.py`'s
+  tuned-config lookup) turned out to need **no changes**: each is already
+  gated behind `device.type == "cuda"` / `torch.cuda.is_available()` /
+  `is not None` checks that are already false/empty on XPU, with an
+  existing plain-copy or skip-the-optimization fallback already in place.
+  Confirmed by reading each call site's guard, not assumed.
+
+### Where this stops
+
+Running the real benchmark (`--moe-strategy hybrid`, synthetic Qwen3-MoE
+shape, 4 layers / 8 experts) on the Arc B60 got further than expected: the
+engine boots on `xpu:0`, resolves `moe_strategy='hybrid'`, sizes the expert
+cache via `--moe-cache-auto`, builds the `CpuMoeExecutor` (both native
+extensions load and run), and completes prefill warmup (real Triton kernel
+JIT, ~18s). It fails on the **first decode step**, inside
+`OffloadMoeCache.copy_missing()`, trying to JIT-compile `fast_index_copy`
+via `tvm_ffi.cpp.extension.load_inline` -- which itself calls
+`_find_cuda_home()` and raises `RuntimeError: Could not find CUDA
+installation` (this JIT path doesn't go through `torch.utils.cpp_extension`
+at all, so the `CUDA_HOME` workaround above doesn't reach it, and wouldn't
+help anyway since no real `nvcc`-compilable CUDA is being ported here).
+
+This is exactly item 3 above: the zero-copy gather kernel that fetches
+missing experts every decode step. There is no plain-copy fallback for it
+in the current code, and writing one is real kernel-level work (either a
+Triton kernel doing the gather from GPU-resident VRAM-only sources -- which
+would mean restructuring `copy_missing()` to always land a full-layer copy
+in VRAM first, rather than gathering piecemeal from a host-mapped pointer
+-- or a genuine SYCL/Level-Zero native extension replicating the zero-copy
+semantics). **This is the concrete next step**, not a vague "needs more
+work": the call site is `offload_cache.py`'s `copy_missing()`
+(`fast_index_copy_jit(...)`), and the fix is to give it a branch that does
+an ordinary bank-to-slot `.copy_()` for the missing rows when
+`fast_index_copy` isn't available, mirroring the pattern
+`prefetch_prefill_layer` already uses for the prefill-overlap path.
+
+### Reproducing the experimental build (not a supported workflow)
+
+For continuing this specific investigation on this machine:
+
+```bash
+.venv/Scripts/python.exe -m pip install nvidia-cuda-runtime-cu12 nvidia-cuda-nvcc-cu12
+# junction a fake CUDA_HOME: <fake>/include -> .venv/.../nvidia/cuda_runtime/include
+#                            <fake>/lib     -> .venv/.../nvidia/cuda_runtime/lib/x64
+# also junction .venv/.../nvidia/cuda_runtime/include/crt -> .../nvidia/cuda_nvcc/include/crt
+#   (cudart headers reference crt/host_defines.h, which only ships in the nvcc package)
+```
+
+Then, with `vcvars64.bat` and `DISTUTILS_USE_SDK=1` applied, run a small
+script that does `torch.utils.cpp_extension.CUDA_HOME = "<fake>"` *before*
+executing `setup.py` (patching the env var alone does nothing -- see above)
+and calls `setup(...)` with `sys.argv = ["setup.py", "build_ext",
+"--inplace"]`. Copy `nvidia/cuda_runtime/bin/cudart64_12.dll` next to the
+built `.pyd` so it's loadable (`_pinned_tensor`'s CUDA calls will still fail
+at runtime with no real driver -- expected, and harmless since `pinned.py`
+never calls into it off CUDA -- but `_cpu_moe`'s non-CUDA code paths, the
+ones this milestone's Python fixes actually use, work).
