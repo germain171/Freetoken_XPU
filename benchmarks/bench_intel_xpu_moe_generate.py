@@ -143,6 +143,9 @@ def main() -> None:
     parser.add_argument("--hidden-size", type=int, default=2048)
     parser.add_argument("--moe-intermediate-size", type=int, default=768)
     parser.add_argument("--vocab-size", type=int, default=151936)
+    parser.add_argument("--num-heads", type=int, default=32)
+    parser.add_argument("--num-kv-heads", type=int, default=4)
+    parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument("--prefill-len", type=int, default=512)
     parser.add_argument("--decode-steps", type=int, default=128)
     parser.add_argument("--moe-strategy", default="fused",
@@ -176,6 +179,8 @@ def main() -> None:
         num_hidden_layers=args.num_layers, num_experts=args.num_experts,
         num_experts_per_tok=args.top_k, hidden_size=args.hidden_size,
         moe_intermediate_size=args.moe_intermediate_size, vocab_size=args.vocab_size,
+        num_attention_heads=args.num_heads, num_key_value_heads=args.num_kv_heads,
+        head_dim=args.head_dim,
     )
     model_dir = _build_model_dir(shape, Path("benchmarks") / ".bench_qwen3_moe")
     print(f"Built synthetic Qwen3-MoE config at {model_dir} "

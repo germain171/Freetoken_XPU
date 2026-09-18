@@ -50,6 +50,10 @@ class BenchmarkRequest(BaseModel):
 class OffloadSweepRequest(BaseModel):
     configs: list[dict] | None = None
 
+
+class FindOptimalRequest(BaseModel):
+    model_id: str
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 LAUNCHER_PORT = 8900
@@ -58,6 +62,7 @@ VERIFIED_MODELS_PATH = REPO_ROOT / "docs" / "intel-port" / "verified_models.json
 BENCHMARK_RESULTS_PATH = REPO_ROOT / "docs" / "intel-port" / "benchmark_results.json"
 BENCHMARK_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_generate.py"
 OFFLOAD_SWEEP_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_moe_generate.py"
+OPTIMAL_CONFIGS_PATH = REPO_ROOT / "docs" / "intel-port" / "optimal_configs.json"
 
 # Decode throughput thresholds (tok/s, bs=1) used to turn a *measured* benchmark
 # result into the same comfortable/tight/too_large fit label the static
@@ -230,6 +235,21 @@ MODEL_CATALOG = [
      "note": "Strongest quality here, leaves less VRAM for long-context KV cache."},
 ]
 
+# MoE models: weights_gb here is the FULL expert-weights footprint at bf16 (all
+# experts), which is the wrong number to compare against VRAM once
+# --moe-strategy cpu keeps most of it in host RAM instead -- so these get no
+# fit badge from the plain VRAM heuristic recommend() uses for the dense
+# catalog above. "Find optimal settings" (docs/intel-port/README.md,
+# Milestone 9) is how you find out whether one of these actually runs on
+# this machine, and at what real throughput.
+MOE_MODEL_CATALOG = [
+    {"id": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "label": "Qwen3-Coder 30B-A3B Instruct",
+     "weights_gb": 58.0, "is_moe": True,
+     "note": "128 experts, top-8 routed, 48 layers. Too large for most single-GPU VRAM "
+             "budgets fully resident -- viable at all only via CPU-offload strategies, "
+             "if this host's RAM can hold the expert banks."},
+]
+
 
 def search_hub_models(query: str, hw: dict) -> list[dict]:
     """Text-generation models on the Hub matching ``query``. No known weight size (the
@@ -253,12 +273,31 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
     return out
 
 
-def model_run_command(model_id: str) -> str:
+def load_optimal_configs() -> dict:
+    """{gpu_name: {model_id: {extra_args, decode_tok_s, ...}}} -- extra CLI flags found by
+    "Find optimal settings" to actually beat the plain default launch on this GPU."""
+    try:
+        return json.loads(OPTIMAL_CONFIGS_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def get_optimal_config(gpu_name: str | None, model_id: str) -> dict | None:
+    return load_optimal_configs().get(gpu_name or "", {}).get(model_id)
+
+
+def model_run_command(model_id: str, hw: dict | None = None) -> str:
     """The exact command that boots this model with ft serve, meant to be copy-pasted
     into a terminal (this fork's own or someone else's runner). ``--model-path`` takes a
     bare HF repo id directly -- freetoken.server.args auto-resolves it via modelscope's
-    snapshot_download if it isn't already a local directory -- so no local path is needed."""
-    return f'ft serve --model-path {model_id} --cuda-graph-max-bs 0 --cors-origins "*"'
+    snapshot_download if it isn't already a local directory -- so no local path is needed.
+    Appends whatever extra flags "Find optimal settings" (Milestone 9) found for this
+    model on this GPU, if any -- the same flags launch_ft_serve() actually launches with."""
+    base = f'ft serve --model-path {model_id} --cuda-graph-max-bs 0 --cors-origins "*"'
+    optimal = get_optimal_config((hw or {}).get("name"), model_id) if hw else None
+    if optimal and optimal.get("extra_args"):
+        base += " " + " ".join(optimal["extra_args"])
+    return base
 
 
 def recommend(hw: dict) -> list[dict]:
@@ -283,7 +322,7 @@ def recommend(hw: dict) -> list[dict]:
             benchmarked = False
         out.append({
             **entry, "fit": fit, "tok_s": tok_s, "benchmarked": benchmarked,
-            "command": model_run_command(entry["id"]),
+            "command": model_run_command(entry["id"], hw),
         })
     # first "comfortable" (or, failing that, first "tight") entry is the headline pick --
     # prefer benchmarked entries over the heuristic when both exist for the same tier
@@ -899,6 +938,196 @@ def start_offload_sweep(configs: list[dict] | None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# "Find optimal settings" (docs/intel-port/README.md, Milestone 9) -- the
+# missing link between a benchmark and the command that actually launches a
+# model. For a MoE catalog entry, plain defaults may not even boot (offload/
+# hybrid are still blocked -- see Milestone 7) or may run far slower than
+# --moe-strategy cpu at the right thread count. This runs a small real-shape
+# sweep (fetched from the model's own HF config, same technique as Milestone
+# 6/8) and persists the winning flags so model_run_command() and
+# launch_ft_serve() both pick them up automatically from then on -- "run as
+# -is" stays available (it's just the base command with no persisted config),
+# "find optimal settings" is opt-in per model.
+# ---------------------------------------------------------------------------
+_find_optimal_jobs: dict[str, dict] = {}
+_find_optimal_jobs_lock = threading.Lock()
+_moe_shape_cache: dict[str, dict] = {}
+
+
+def fetch_moe_shape(model_id: str) -> dict:
+    """Real MoE architecture dims from the model's own HF config.json (a few KB, no
+    checkpoint download) -- same rationale as fetch_model_shape() for the dense
+    benchmark: accurate per-expert GEMV cost without downloading ~58GB of weights."""
+    if model_id in _moe_shape_cache:
+        return _moe_shape_cache[model_id]
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(model_id, "config.json")
+    cfg = json.loads(Path(path).read_text())
+    shape = {
+        "hidden_size": cfg["hidden_size"],
+        "moe_intermediate_size": cfg["moe_intermediate_size"],
+        "num_hidden_layers": cfg["num_hidden_layers"],
+        "num_experts": cfg["num_experts"],
+        "num_experts_per_tok": cfg["num_experts_per_tok"],
+        "num_heads": cfg.get("num_attention_heads", 32),
+        "num_kv_heads": cfg.get("num_key_value_heads", cfg.get("num_attention_heads", 32)),
+        "head_dim": cfg.get("head_dim", cfg["hidden_size"] // cfg.get("num_attention_heads", 32)),
+        "vocab_size": cfg.get("vocab_size", 151936),
+    }
+    _moe_shape_cache[model_id] = shape
+    return shape
+
+
+def _estimate_moe_expert_weights_gb(shape: dict) -> float:
+    """Approximate total expert-bank size at bf16 across every layer -- gate_up (2 x
+    moe_intermediate x hidden) + down (hidden x moe_intermediate) per expert, the same
+    ~3 x I x H per-expert rule of thumb the bf16 bank schema uses. This is the number
+    that matters for --moe-strategy cpu, since that's what has to fit in *host RAM*, not
+    VRAM -- deliberately not routed through recommend()'s VRAM-based fit heuristic."""
+    per_expert_params = 3 * shape["moe_intermediate_size"] * shape["hidden_size"]
+    total_params = shape["num_hidden_layers"] * shape["num_experts"] * per_expert_params
+    return round(total_params * 2 / (1 << 30), 1)
+
+
+def _commit_and_push_optimal(model_id: str) -> str:
+    rel_path = str(OPTIMAL_CONFIGS_PATH.relative_to(REPO_ROOT))
+    _git("add", rel_path)
+    diff = _git("diff", "--cached", "--quiet", rel_path)
+    if diff.returncode == 0:
+        return "no change to push (already recorded identically)"
+    commit = _git("commit", "-m", f"chore(optimal-configs): {model_id} tuned\n\nAuto-recorded by web/launcher.py's find-optimal-settings run.")
+    if commit.returncode != 0:
+        return f"commit failed: {commit.stderr.strip()}"
+    push = _git("push")
+    if push.returncode != 0:
+        return f"committed locally, but push failed (offline? no remote access?): {push.stderr.strip()}"
+    return "committed and pushed to GitHub"
+
+
+def _run_find_optimal(job_id: str, model_id: str) -> None:
+    import tempfile
+
+    hw = detect_hardware()
+    gpu_name = hw.get("name") or "unknown-gpu"
+    with _find_optimal_jobs_lock:
+        _find_optimal_jobs[job_id]["log"].append(f"Fetching {model_id}'s real architecture from its HF config...")
+    try:
+        shape = fetch_moe_shape(model_id)
+        expert_weights_gb = _estimate_moe_expert_weights_gb(shape)
+        host_ram_free_gb = hw.get("host_ram_free_gb")
+        fits_host_ram = host_ram_free_gb is not None and expert_weights_gb * 1.1 <= host_ram_free_gb
+        with _find_optimal_jobs_lock:
+            _find_optimal_jobs[job_id]["log"].append(
+                f"Real shape: {shape['num_hidden_layers']} layers x {shape['num_experts']} experts "
+                f"(top-{shape['num_experts_per_tok']}) -- ~{expert_weights_gb} GB of expert weights at bf16, "
+                f"{'fits' if fits_host_ram else 'does NOT fit'} in this host's "
+                f"{host_ram_free_gb if host_ram_free_gb is not None else '?'} GB free RAM."
+            )
+
+        # Sweep a scaled-down version of the real shape (same depth/expert-count
+        # reduction bench_intel_xpu_moe_generate.py's own docstring justifies: per-expert
+        # GEMV cost -- what --moe-cpu-threads actually changes -- doesn't depend on how
+        # many layers or experts exist, only on real per-expert dimensions, which stay
+        # real here). Keeps the sweep itself safely within this machine's RAM regardless
+        # of whether the full real model would fit.
+        sweep_layers = min(shape["num_hidden_layers"], 4)
+        sweep_experts = min(shape["num_experts"], 8)
+        cores = hw.get("cpu_logical_cores") or 4
+        thread_points = sorted({max(1, cores // 4), max(1, cores // 2), cores})
+
+        results = []
+        for threads in thread_points:
+            label = f"moe_cpu_threads={threads}"
+            with _find_optimal_jobs_lock:
+                _find_optimal_jobs[job_id]["log"].append(f"Running {label}...")
+            json_out = Path(tempfile.gettempdir()) / f"ft_find_optimal_{job_id}_{uuid.uuid4().hex[:8]}.json"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO_ROOT / "python")
+            args = [
+                sys.executable, str(OFFLOAD_SWEEP_SCRIPT),
+                "--num-layers", str(sweep_layers), "--num-experts", str(sweep_experts),
+                "--top-k", str(min(shape["num_experts_per_tok"], sweep_experts)),
+                "--hidden-size", str(shape["hidden_size"]),
+                "--moe-intermediate-size", str(shape["moe_intermediate_size"]),
+                "--vocab-size", str(shape["vocab_size"]),
+                "--num-heads", str(shape["num_heads"]), "--num-kv-heads", str(shape["num_kv_heads"]),
+                "--head-dim", str(shape["head_dim"]),
+                "--prefill-len", "64", "--decode-steps", "16",
+                "--moe-strategy", "cpu", "--moe-cpu-threads", str(threads),
+                "--json-out", str(json_out),
+            ]
+            try:
+                proc = subprocess.run(args, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=180)
+                if proc.returncode != 0:
+                    tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-6:])
+                    with _find_optimal_jobs_lock:
+                        _find_optimal_jobs[job_id]["log"].append(f"{label}: failed -- {tail.splitlines()[-1] if tail else 'unknown error'}")
+                    continue
+                data = json.loads(json_out.read_text())
+                json_out.unlink(missing_ok=True)
+                results.append({"threads": threads, "decode_tok_s": data["decode_tok_s"]})
+                with _find_optimal_jobs_lock:
+                    _find_optimal_jobs[job_id]["log"].append(f"{label}: {data['decode_tok_s']:.1f} tok/s decode")
+            except subprocess.TimeoutExpired:
+                with _find_optimal_jobs_lock:
+                    _find_optimal_jobs[job_id]["log"].append(f"{label}: timed out")
+
+        if not results:
+            with _find_optimal_jobs_lock:
+                _find_optimal_jobs[job_id]["status"] = "error"
+                _find_optimal_jobs[job_id]["error"] = "every --moe-strategy cpu thread count failed -- see log"
+            return
+
+        best = max(results, key=lambda r: r["decode_tok_s"])
+        entry = {
+            "extra_args": ["--moe-strategy", "cpu", "--moe-cpu-threads", str(best["threads"])],
+            "decode_tok_s": best["decode_tok_s"],
+            "expert_weights_gb": expert_weights_gb,
+            "fits_host_ram": fits_host_ram,
+            "swept_shape": {"layers": sweep_layers, "experts": sweep_experts},
+            "found_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        all_configs = load_optimal_configs()
+        all_configs.setdefault(gpu_name, {})[model_id] = entry
+        OPTIMAL_CONFIGS_PATH.write_text(json.dumps(all_configs, indent=2) + "\n")
+        push_result = _commit_and_push_optimal(model_id)
+        with _find_optimal_jobs_lock:
+            _find_optimal_jobs[job_id]["log"].append(
+                f"Best: --moe-cpu-threads {best['threads']} ({best['decode_tok_s']:.1f} tok/s) -- {push_result}"
+            )
+            _find_optimal_jobs[job_id]["result"] = entry
+            _find_optimal_jobs[job_id]["status"] = "done"
+    except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed
+        with _find_optimal_jobs_lock:
+            _find_optimal_jobs[job_id]["status"] = "error"
+            _find_optimal_jobs[job_id]["error"] = str(exc)
+
+
+def start_find_optimal(model_id: str) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    with _find_optimal_jobs_lock:
+        _find_optimal_jobs[job_id] = {"status": "running", "model_id": model_id, "log": [], "result": None}
+    threading.Thread(target=_run_find_optimal, args=(job_id, model_id), daemon=True).start()
+    return job_id
+
+
+def moe_catalog_with_status(hw: dict) -> list[dict]:
+    optimal_for_gpu = load_optimal_configs().get(hw.get("name") or "", {})
+    cached = get_cached_models()
+    out = []
+    for entry in MOE_MODEL_CATALOG:
+        optimal = optimal_for_gpu.get(entry["id"])
+        out.append({
+            **entry,
+            "command": model_run_command(entry["id"], hw),
+            "optimal": optimal,
+            "cached": entry["id"] in cached,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
 # ft serve process management
 # ---------------------------------------------------------------------------
 _serve_lock = threading.Lock()
@@ -983,11 +1212,15 @@ def unload_ft_serve() -> bool:
 
 def launch_ft_serve(model_id: str, model_path: str) -> None:
     hw_before_load = detect_hardware()
+    optimal = get_optimal_config(hw_before_load.get("name"), model_id)
+    extra_args = optimal["extra_args"] if optimal else []
     with _serve_lock:
         _stop_current_ft_serve_locked()
         _serve_state["status"] = "loading"
         _serve_state["model_id"] = model_id
         _serve_state["log_tail"] = []
+        if extra_args:
+            _append_log(f"Using settings found by a previous benchmark: {' '.join(extra_args)}")
 
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT / "python")
@@ -997,7 +1230,8 @@ def launch_ft_serve(model_id: str, model_path: str) -> None:
              "--model-path", model_path,
              "--cuda-graph-max-bs", "0",
              "--cors-origins", "*",
-             "--port", str(FT_SERVE_PORT)],
+             "--port", str(FT_SERVE_PORT),
+             *extra_args],
             cwd=str(REPO_ROOT),
             env=env,
             stdout=subprocess.PIPE,
@@ -1067,6 +1301,23 @@ def main() -> None:
     def api_offload_sweep_status(job_id: str):
         with _offload_sweep_jobs_lock:
             job = _offload_sweep_jobs.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "unknown job_id"}, status_code=404)
+        return job
+
+    @app.get("/api/moe_models")
+    def api_moe_models():
+        return {"models": moe_catalog_with_status(detect_hardware())}
+
+    @app.post("/api/find_optimal/start")
+    def api_find_optimal_start(req: FindOptimalRequest):
+        job_id = start_find_optimal(req.model_id)
+        return {"job_id": job_id}
+
+    @app.get("/api/find_optimal/{job_id}")
+    def api_find_optimal_status(job_id: str):
+        with _find_optimal_jobs_lock:
+            job = _find_optimal_jobs.get(job_id)
         if job is None:
             return JSONResponse({"error": "unknown job_id"}, status_code=404)
         return job

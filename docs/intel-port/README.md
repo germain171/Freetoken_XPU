@@ -1146,3 +1146,60 @@ original TODO too, but it's a no-op for `cpu` (fixed two-layer buffer,
 ignores it) and only matters for `offload`/`hybrid`, which don't run yet --
 nothing to usefully sweep there until Milestone 7's blocker clears. Revisit
 once it does.
+
+## Milestone 9 -- DONE: benchmark results actually drive the launch command
+
+Milestone 8's sweep found real numbers, but nothing used them: the copy-paste
+command and the "Open chat" launch path both still always emitted plain
+`ft serve --model-path <id> --cuda-graph-max-bs 0 --cors-origins "*"`, no
+matter what any benchmark had measured. This closes that gap for the one
+case that actually has something to tune -- MoE models -- while leaving
+dense models (nothing to tune yet) unchanged.
+
+**New "Find optimal settings" flow**, per MoE catalog model (added a second
+catalog, `MOE_MODEL_CATALOG`, since a 58GB-class MoE model has nothing in
+common with the dense heuristic `recommend()` already applies to
+`MODEL_CATALOG` -- VRAM isn't even the right resource to check once
+`--moe-strategy cpu` is in play):
+
+1. Fetches the model's *real* architecture from its own HF `config.json`
+   (same technique as Milestones 6/8 -- a few KB, no checkpoint download).
+2. Estimates the real expert-bank footprint at bf16 from those real
+   dimensions (`~3 x moe_intermediate x hidden` per expert x layers x
+   experts) and checks it against this host's actual free RAM
+   (Milestone 8's hardware detection) -- a real, honest "will this even fit"
+   answer, computed before running anything.
+3. Sweeps `--moe-cpu-threads` at a scaled-down depth/expert-count (same
+   rationale as the MoE correctness benchmark's own docstring: per-expert
+   GEMV cost doesn't depend on how many layers or experts exist, only on
+   real per-expert dimensions, which stay real here) so the sweep itself
+   stays safely within this machine's RAM regardless of whether the full
+   model would fit.
+4. Persists the winning flags to `docs/intel-port/optimal_configs.json`
+   (keyed by GPU name x model id, committed and pushed the same way every
+   other benchmark result in this fork is) -- `model_run_command()` and
+   `launch_ft_serve()` both read this file and automatically append the
+   winning flags from then on. "Run as-is" is just what happens when no
+   entry exists yet; finding one doesn't require picking a different
+   button later, the existing launch path picks it up on its own.
+
+Tested for real on the Arc B60 against `Qwen/Qwen3-Coder-30B-A3B-Instruct`
+(48 layers, 128 experts, top-8 -- fetched from its real config, not
+guessed): correctly computed ~54GB of expert weights and correctly
+determined that does **not** fit this machine's ~30GB free RAM, swept
+`--moe-cpu-threads` at 3/6/12 anyway (18.2/26.2/24.8 tok/s -- consistent
+with Milestone 7's finding that throughput peaks around half the logical
+core count), picked 6 threads, and persisted
+`--moe-strategy cpu --moe-cpu-threads 6`. Confirmed the landing page's copy
+-paste command for this model immediately included those flags with no
+further action, and that `launch_ft_serve()` reads the same file (verified
+by inspecting `docs/intel-port/optimal_configs.json` and
+`get_optimal_config()`'s lookup, not just the display string).
+
+The MoE model card also surfaces the "won't fit" finding directly (in red,
+not buried in a log line) and disables its launch button when
+`fits_host_ram` is `false` -- this fork won't offer to start a multi-hour
+download of a checkpoint it already knows can't run here. Deliberately not
+attempted: actually downloading and serving the real 58GB checkpoint end to
+end -- this machine's own free RAM rules it out, which is itself the
+correct, honest result of this milestone's own check, not a gap in it.

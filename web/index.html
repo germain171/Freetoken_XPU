@@ -303,6 +303,14 @@
     <div class="bench-progress" id="sweepProgress"></div>
   </section>
 
+  <section class="glass" id="moeSection">
+    <h2>MoE models <span class="badge unknown">experimental</span></h2>
+    <p class="section-lede">Large mixture-of-experts models that won't fit fully in this GPU's VRAM. Run as-is
+      (plain defaults) or find this hardware's optimal launch settings first &mdash; per model, since the
+      right CPU-offload configuration depends on the model's own shape, not just the GPU.</p>
+    <div class="model-list" id="moeModelList"></div>
+  </section>
+
   <section class="glass" id="modelSection">
     <h2>Recommended models</h2>
     <p class="section-lede">Sized to what your detected hardware can actually run &mdash; not just what exists.</p>
@@ -373,6 +381,7 @@
     runSweepBtn: document.getElementById("runSweepBtn"),
     sweepStatusText: document.getElementById("sweepStatusText"),
     sweepProgress: document.getElementById("sweepProgress"),
+    moeModelList: document.getElementById("moeModelList"),
     progressPanel: document.getElementById("progressPanel"),
     progressModelName: document.getElementById("progressModelName"),
     stepDownload: document.getElementById("stepDownload"),
@@ -715,6 +724,129 @@
     } catch (err) { /* best-effort -- no persisted benchmark yet is fine */ }
   }
 
+  async function loadMoeModels() {
+    try {
+      var res = await fetch(API + "/api/moe_models");
+      var data = await res.json();
+      renderMoeModels(data.models || []);
+    } catch (err) {
+      els.moeModelList.innerHTML = '<div class="empty-note">Could not load MoE models: ' + err + '</div>';
+    }
+  }
+
+  function renderMoeModels(models) {
+    els.moeModelList.innerHTML = "";
+    models.forEach(function (m) {
+      var card = document.createElement("div");
+      card.className = "model-card";
+
+      var info = document.createElement("div");
+      info.className = "model-info";
+
+      var nameRow = document.createElement("div");
+      nameRow.className = "model-name-row";
+      var name = document.createElement("span");
+      name.className = "model-name";
+      name.textContent = m.label;
+      nameRow.appendChild(name);
+      var badge = document.createElement("span");
+      if (m.optimal) {
+        badge.className = "badge " + (m.optimal.fits_host_ram === false ? "too_large" : "comfortable");
+        badge.textContent = m.optimal.fits_host_ram === false ? "won't fit as-is" : "optimized";
+      } else {
+        badge.className = "badge unknown";
+        badge.textContent = "not benchmarked";
+      }
+      nameRow.appendChild(badge);
+      info.appendChild(nameRow);
+
+      var note = document.createElement("div");
+      note.className = "model-note";
+      note.textContent = m.note;
+      info.appendChild(note);
+
+      var size = document.createElement("div");
+      size.className = "model-size mono";
+      size.textContent = "~" + m.weights_gb + " GB experts (bf16)";
+      if (m.optimal) {
+        var threadIdx = m.optimal.extra_args.indexOf("--moe-cpu-threads");
+        size.textContent += " · " + m.optimal.decode_tok_s + " tok/s decode at " +
+          (threadIdx >= 0 ? m.optimal.extra_args[threadIdx + 1] + " CPU threads" : "its found settings") +
+          " (small-scale sweep, this model's real architecture)";
+      }
+      info.appendChild(size);
+
+      if (m.optimal && m.optimal.fits_host_ram === false) {
+        var warn = document.createElement("div");
+        warn.className = "model-note";
+        warn.style.color = "var(--bad)";
+        warn.textContent = "~" + m.optimal.expert_weights_gb + " GB of expert weights won't fit in this " +
+          "machine's free host RAM -- downloading and running this model isn't expected to work here.";
+        info.appendChild(warn);
+      }
+
+      var cmdRow = document.createElement("div");
+      cmdRow.className = "cmd-row";
+      var cmdBox = document.createElement("code");
+      cmdBox.className = "cmd-box mono";
+      cmdBox.textContent = m.command;
+      var copyBtn = document.createElement("button");
+      copyBtn.className = "btn ghost copy-btn";
+      copyBtn.textContent = "Copy command";
+      copyBtn.addEventListener("click", function () { copyToClipboard(m.command, copyBtn); });
+      cmdRow.appendChild(cmdBox);
+      cmdRow.appendChild(copyBtn);
+      info.appendChild(cmdRow);
+
+      var actions = document.createElement("div");
+      actions.className = "model-actions";
+
+      var findBtn = document.createElement("button");
+      findBtn.className = "btn ghost";
+      findBtn.textContent = m.optimal ? "Re-run optimal-settings search" : "Find optimal settings";
+      findBtn.addEventListener("click", function () { runFindOptimal(m, findBtn); });
+      actions.appendChild(findBtn);
+
+      var cached = cachedMap[m.id];
+      var launchBtn = document.createElement("button");
+      launchBtn.className = "btn";
+      launchBtn.textContent = cached ? "Open chat" : "Run as-is / with optimal settings";
+      launchBtn.disabled = !!(m.optimal && m.optimal.fits_host_ram === false);
+      launchBtn.addEventListener("click", function () {
+        if (cached) openCachedModel(m, cached); else startFlow(m);
+      });
+      actions.appendChild(launchBtn);
+
+      card.appendChild(info);
+      card.appendChild(actions);
+      els.moeModelList.appendChild(card);
+    });
+  }
+
+  async function runFindOptimal(model, btnEl) {
+    var original = btnEl.textContent;
+    btnEl.disabled = true;
+    btnEl.textContent = "Searching…";
+    try {
+      var startRes = await fetch(API + "/api/find_optimal/start", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model_id: model.id }),
+      }).then(function (r) { return r.json(); });
+      var jobId = startRes.job_id;
+      while (true) {
+        await sleep(2000);
+        var job = await fetch(API + "/api/find_optimal/" + jobId).then(function (r) { return r.json(); });
+        btnEl.textContent = "Searching… (" + (job.log || []).length + ")";
+        if (job.status === "done" || job.status === "error") break;
+      }
+      await loadMoeModels();
+    } catch (err) {
+      btnEl.textContent = "Search failed";
+      setTimeout(function () { btnEl.textContent = original; btnEl.disabled = false; }, 2000);
+      return;
+    }
+    btnEl.disabled = false;
+  }
+
   function sweepConfigLabel(cfg) {
     return Object.keys(cfg).map(function (k) { return k + "=" + cfg[k]; }).join(", ");
   }
@@ -1002,7 +1134,10 @@
   els.runSweepBtn.addEventListener("click", runOffloadSweep);
 
   loadHardware();
-  Promise.all([loadVerified(), loadCached()]).then(loadRecommendations).then(showPersistedBenchmark);
+  Promise.all([loadVerified(), loadCached()]).then(function () {
+    loadRecommendations();
+    loadMoeModels();
+  }).then(showPersistedBenchmark);
   checkRunning();
   setInterval(checkRunning, 3000);
 })();
