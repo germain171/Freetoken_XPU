@@ -214,6 +214,109 @@ def recommend(hw: dict) -> list[dict]:
     return out
 
 
+def generate_benchmark_report(hw: dict) -> str:
+    """A standalone HTML page explaining *why* each model got its fit badge and why one
+    is recommended -- the same reasoning recommend() applies, spelled out in prose instead
+    of just a badge, so someone deciding what to run can see the numbers behind the pick."""
+    import html as html_mod
+
+    models = recommend(hw)
+    free_gb = hw.get("free_vram_gb", 0) if hw.get("available") else 0
+    any_benchmarked = any(m["benchmarked"] for m in models)
+    generated_at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+
+    def esc(s):
+        return html_mod.escape(str(s)) if s is not None else ""
+
+    def reason_for(m: dict) -> str:
+        if m["benchmarked"]:
+            if m["fit"] == "comfortable":
+                return (f"Measured {m['tok_s']} tok/s decode on this exact GPU -- comfortably above the "
+                        f"~{BENCH_COMFORTABLE_TOK_S:.0f} tok/s streaming-reads-smoothly threshold.")
+            if m["fit"] == "tight":
+                return (f"Measured {m['tok_s']} tok/s decode -- above the ~{BENCH_TIGHT_TOK_S:.0f} tok/s floor "
+                        f"but below the {BENCH_COMFORTABLE_TOK_S:.0f} tok/s comfortable threshold, so replies "
+                        f"will visibly lag word-by-word.")
+            return (f"Measured {m['tok_s']} tok/s decode -- below the ~{BENCH_TIGHT_TOK_S:.0f} tok/s floor this "
+                    f"port treats as usable at all.")
+        need = m["weights_gb"]
+        if m["fit"] == "comfortable":
+            return (f"Not yet benchmarked -- estimated from weight size alone: {need} GB needs about "
+                    f"{need * 2.5:.1f} GB free for comfortable headroom (KV cache, activations), and this "
+                    f"GPU has {free_gb} GB free.")
+        if m["fit"] == "tight":
+            return (f"Not yet benchmarked -- estimated from weight size alone: {need} GB clears the "
+                    f"~{need * 1.3:.1f} GB minimum-headroom bar but not the {need * 2.5:.1f} GB comfortable "
+                    f"one, against {free_gb} GB free.")
+        return (f"Not yet benchmarked -- estimated from weight size alone: {need} GB needs at least "
+                f"~{need * 1.3:.1f} GB free, more than this GPU's {free_gb} GB.")
+
+    recommended = next((m for m in models if m["recommended"]), None)
+    rows = "\n".join(f"""
+      <tr>
+        <td>{esc(m['label'])}{' <span class="pill pill-rec">Recommended</span>' if m['recommended'] else ''}</td>
+        <td><span class="pill pill-{esc(m['fit'])}">{esc(m['fit'].replace('_', ' '))}</span></td>
+        <td class="mono">{esc(m['weights_gb'])} GB</td>
+        <td class="mono">{esc(m['tok_s']) + ' tok/s' if m['tok_s'] is not None else '&mdash;'}</td>
+        <td>{esc(reason_for(m))}</td>
+        <td><code class="mono">{esc(m['command'])}</code></td>
+      </tr>""" for m in models)
+
+    recommendation_summary = (
+        f"<strong>{esc(recommended['label'])}</strong> is the recommendation: it's the largest catalog model "
+        f"classified \"comfortable\" on this GPU{' (using real benchmark data)' if recommended['benchmarked'] else ' (estimated -- run the benchmark for a measured number)'}, "
+        f"balancing capability against headroom for the KV cache and activation memory a real chat session needs "
+        f"beyond just the model weights."
+        if recommended else
+        "No catalog model classified as comfortable or tight on this GPU -- every size here is estimated too "
+        "large for its free VRAM."
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FreeToken_XPU -- Benchmark Report</title>
+<style>
+  body {{ background: #0b0d16; color: #e7e9f5; font: 14px/1.5 -apple-system, Segoe UI, sans-serif; margin: 0; padding: 32px 24px 64px; }}
+  .wrap {{ max-width: 920px; margin: 0 auto; }}
+  h1 {{ font-size: 22px; margin-bottom: 4px; }}
+  .sub {{ color: #9aa0c0; font-size: 12.5px; margin-bottom: 28px; }}
+  .mono {{ font-family: "JetBrains Mono", Consolas, monospace; }}
+  .banner {{ background: rgba(255,180,84,0.12); border: 1px solid rgba(255,180,84,0.3); border-radius: 8px; padding: 12px 16px; margin-bottom: 24px; font-size: 13px; }}
+  .summary {{ background: linear-gradient(150deg, rgba(53,211,153,0.10), rgba(111,146,255,0.06)); border: 1px solid rgba(53,211,153,0.3); border-radius: 10px; padding: 16px 20px; margin-bottom: 28px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.08); vertical-align: top; }}
+  th {{ color: #9aa0c0; font-weight: 600; text-transform: uppercase; font-size: 10.5px; letter-spacing: 0.04em; }}
+  code {{ background: rgba(0,0,0,0.35); padding: 3px 6px; border-radius: 4px; display: inline-block; }}
+  .pill {{ font-size: 10px; padding: 2px 8px; border-radius: 999px; font-weight: 600; white-space: nowrap; }}
+  .pill-comfortable {{ background: rgba(53,211,153,0.16); color: #35d399; border: 1px solid rgba(53,211,153,0.3); }}
+  .pill-tight {{ background: rgba(255,180,84,0.16); color: #ffb454; border: 1px solid rgba(255,180,84,0.3); }}
+  .pill-too_large {{ background: rgba(255,107,107,0.14); color: #ff6b6b; border: 1px solid rgba(255,107,107,0.28); }}
+  .pill-rec {{ background: rgba(144,170,255,0.22); color: #c7d3ff; border: 1px solid rgba(144,170,255,0.4); margin-left: 6px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Benchmark report -- {esc(hw.get('name') or 'no GPU detected')}</h1>
+  <div class="sub">Generated {generated_at} &middot; backend {esc(hw.get('backend'))} &middot;
+    {esc(hw.get('total_vram_gb'))} GB total / {esc(free_gb)} GB free VRAM</div>
+
+  {'' if any_benchmarked else '''<div class="banner">No benchmark has been run yet on this GPU -- every fit badge and tok/s
+    figure below is estimated from weight size alone, not measured. Run the benchmark from the landing page for real
+    numbers.</div>'''}
+
+  <div class="summary">{recommendation_summary}</div>
+
+  <table>
+    <thead><tr><th>Model</th><th>Fit</th><th>Weights</th><th>Decode tok/s</th><th>Why</th><th>Run it yourself</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+</div>
+</body>
+</html>"""
+
+
 # ---------------------------------------------------------------------------
 # Locally cached models -- already downloaded, no need to fetch again
 # ---------------------------------------------------------------------------
@@ -720,7 +823,7 @@ def main() -> None:
 
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse
     from fastapi.staticfiles import StaticFiles
     import uvicorn
 
@@ -748,6 +851,10 @@ def main() -> None:
     def api_benchmark_start(req: BenchmarkRequest):
         job_id = start_benchmark(req.model_ids)
         return {"job_id": job_id}
+
+    @app.get("/api/benchmark/report")
+    def api_benchmark_report():
+        return HTMLResponse(generate_benchmark_report(detect_hardware()))
 
     @app.get("/api/benchmark/{job_id}")
     def api_benchmark_status(job_id: str):
