@@ -15,6 +15,22 @@
         "experts": 8
       },
       "found_at": "2026-09-18T13:32:58Z"
+    },
+    "openai/gpt-oss-20b": {
+      "extra_args": [
+        "--moe-strategy",
+        "cpu",
+        "--moe-cpu-threads",
+        "12"
+      ],
+      "decode_tok_s": 11.9,
+      "expert_weights_gb": 9.4,
+      "fits_host_ram": true,
+      "swept_shape": {
+        "layers": 4,
+        "experts": 8
+      },
+      "found_at": "2026-09-18T15:33:30Z"
     }
   }
 }
