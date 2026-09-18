@@ -271,36 +271,72 @@ def supported_architectures() -> set[str]:
 def search_hub_models(query: str, hw: dict) -> list[dict]:
     """Text-generation models on the Hub matching ``query``. No known weight size (the
     Hub's list API doesn't report it), so these carry no fit badge -- only the curated
-    catalog above gets a hardware-fit estimate; search results are launched as-is.
+    catalog above gets a hardware-fit estimate.
 
     ``expand=["config"]`` gets each result's declared architecture in the same list
-    call (no per-model config.json fetch needed) -- checked against this fork's real
-    supported-architecture registry so an incompatible model (e.g. PhiMoEForCausalLM,
-    which this engine doesn't register at all) is flagged *before* a multi-GB download,
-    not after `ft serve` fails on it."""
+    call (no per-model config.json fetch needed for that part) -- checked against this
+    fork's real supported-architecture registry so an incompatible model (e.g.
+    PhiMoEForCausalLM, which this engine doesn't register at all) is flagged *before*
+    a multi-GB download, not after `ft serve` fails on it. The Hub's list API's
+    ``expand=config`` payload is only a partial projection though (confirmed: it drops
+    fields like ``n_routed_experts`` that a direct config.json fetch has) -- not
+    reliable enough to detect MoE-ness from, so supported results (small, bounded set
+    per search) get one extra real ``hf_hub_download(id, "config.json")`` each via
+    fetch_moe_shape's own alias table, the same accurate check used everywhere else in
+    this file, rather than a second, looser heuristic. Every result also gets a
+    copy-paste command (merging any already-found optimal settings, same as the
+    curated catalogs) -- so "Find optimal settings" isn't limited to the two
+    hand-picked MOE_MODEL_CATALOG entries, it works on whatever a user finds here too."""
+    from concurrent.futures import ThreadPoolExecutor
     from huggingface_hub import HfApi
 
     api = HfApi()
-    hits = api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", limit=15, expand=["config"])
+    hits = list(api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", limit=15, expand=["config"]))
     known = supported_architectures()
-    out = []
+
+    entries = []
     for m in hits:
         config = getattr(m, "config", None) or {}
         architectures = config.get("architectures") or []
         arch = architectures[0] if architectures else None
-        out.append({
+        entries.append({
             "id": m.id,
             "label": m.id.split("/")[-1],
             "downloads": getattr(m, "downloads", None),
-            "weights_gb": None,
-            "note": None,
-            "fit": "unknown",
-            "recommended": False,
             "architecture": arch,
             # None (not False) when the Hub didn't report an architecture at all --
             # that's "unknown", not "known unsupported", and shouldn't block a launch
             # the same heuristic-not-guaranteed way a real incompatibility should.
             "supported": (arch in known) if arch else None,
+        })
+
+    def probe_is_moe(entry: dict) -> bool:
+        if entry["supported"] is False:
+            return False
+        try:
+            fetch_moe_shape(entry["id"])
+            return True
+        except Exception:  # noqa: BLE001 -- most models are dense; this is expected, not an error
+            return False
+
+    # One real config.json fetch per non-ruled-out result (the Hub list API's
+    # expand=config is only a partial field projection -- confirmed unreliable for
+    # this, see the docstring). Parallelized: sequential took ~11s for 15 results,
+    # this is I/O-bound HTTP with no shared state to race on.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        is_moe_flags = list(pool.map(probe_is_moe, entries))
+
+    out = []
+    for entry, is_moe in zip(entries, is_moe_flags):
+        out.append({
+            **entry,
+            "weights_gb": None,
+            "note": None,
+            "fit": "unknown",
+            "recommended": False,
+            "is_moe": is_moe,
+            "command": model_run_command(entry["id"], hw) if entry["supported"] is not False else None,
+            "optimal": get_optimal_config(hw.get("name"), entry["id"]) if is_moe else None,
         })
     return out
 
@@ -995,42 +1031,69 @@ _find_optimal_jobs_lock = threading.Lock()
 _moe_shape_cache: dict[str, dict] = {}
 
 
+# Field-name variants seen across this fork's actually-supported MoE architectures'
+# HF configs (confirmed by fetching each family's real config, not guessed): adding
+# support for a new architecture's config should mean adding one alias to one of
+# these tuples, not writing a new one-off extraction function. Order matters within a
+# tuple -- more specific/accurate names first, generic fallbacks last (e.g. MiniMax's
+# plain "intermediate_size" is its DENSE-path width, not the expert width, so it must
+# lose to "mlp_intermediate_size" when both are present).
+_MOE_EXPERT_COUNT_FIELDS = ("num_experts", "num_local_experts", "n_routed_experts")
+_MOE_SHARED_EXPERT_FIELDS = ("num_shared_experts", "n_shared_experts")
+_MOE_INTERMEDIATE_FIELDS = ("moe_intermediate_size", "mlp_intermediate_size", "intermediate_size")
+_MOE_TOPK_FIELDS = ("num_experts_per_tok", "num_selected_experts", "moe_topk", "top_k")
+
+# Bytes/param for a checkpoint's own declared quantization_config.quant_method --
+# CpuMoeExecutor natively supports several of these formats (_WFMT_IDS in
+# moe/cpu_executor.py), so a quantized checkpoint needs far less host RAM than a bf16
+# estimate would claim. Missing or unrecognized quant_method falls back to bf16 (2.0)
+# -- an intentionally conservative default over silently underestimating.
+_QUANT_BYTES_PER_PARAM = {
+    "mxfp4": 0.53, "nvfp4": 0.53,
+    "fp8": 1.0, "float8_e4m3fn": 1.0, "e4m3": 1.0,
+    "int8": 1.0,
+    "int4": 0.5, "q4_0": 0.5,
+}
+
+
+def _resolve_field(cfg: dict, aliases: tuple[str, ...], model_id: str, what: str):
+    for name in aliases:
+        if name in cfg:
+            return cfg[name]
+    raise ValueError(f"{model_id}: could not find {what} in config.json "
+                      f"(looked for {', '.join(aliases)}) -- this architecture's config "
+                      f"uses a field name not yet in this fork's alias table (see "
+                      f"_MOE_EXPERT_COUNT_FIELDS etc. in web/launcher.py)")
+
+
 def fetch_moe_shape(model_id: str) -> dict:
     """Real MoE architecture dims from the model's own HF config.json (a few KB, no
     checkpoint download) -- same rationale as fetch_model_shape() for the dense
-    benchmark: accurate per-expert GEMV cost without downloading ~58GB of weights."""
+    benchmark: accurate per-expert GEMV cost without downloading a multi-GB checkpoint.
+    Works for any of this fork's supported MoE architectures via the alias tables
+    above, not just the ones already in MOE_MODEL_CATALOG -- this is what lets "Find
+    optimal settings" run against whatever a user finds through search."""
     if model_id in _moe_shape_cache:
         return _moe_shape_cache[model_id]
     from huggingface_hub import hf_hub_download
 
     path = hf_hub_download(model_id, "config.json")
     cfg = json.loads(Path(path).read_text())
-    # Field names vary by family: Qwen3-MoE uses moe_intermediate_size/num_experts,
-    # gpt-oss uses intermediate_size/num_local_experts for the same concepts --
-    # fall back across the variants seen in this fork's supported MoE architectures
-    # rather than assuming one family's naming.
-    num_experts = cfg.get("num_experts", cfg.get("num_local_experts"))
-    if num_experts is None:
-        raise ValueError(f"{model_id}: could not find an expert count in config.json "
-                          f"(looked for num_experts, num_local_experts)")
-    # Checkpoint's own declared quantization, if any -- CpuMoeExecutor natively supports
-    # mxfp4_triton (~4.25 bits/param with block scales) alongside bf16, so a
-    # native-mxfp4 checkpoint (e.g. gpt-oss) needs roughly a quarter the host RAM a bf16
-    # estimate would claim. Anything else (or no quantization_config at all) is treated
-    # as bf16 -- an intentionally conservative default over silently underestimating.
+    num_experts = _resolve_field(cfg, _MOE_EXPERT_COUNT_FIELDS, model_id, "an expert count")
+    num_shared_experts = next((cfg[f] for f in _MOE_SHARED_EXPERT_FIELDS if f in cfg), 0)
     quant_method = (cfg.get("quantization_config") or {}).get("quant_method")
-    bytes_per_param = 0.53 if quant_method == "mxfp4" else 2.0
     shape = {
         "hidden_size": cfg["hidden_size"],
-        "moe_intermediate_size": cfg.get("moe_intermediate_size", cfg["intermediate_size"]),
+        "moe_intermediate_size": _resolve_field(cfg, _MOE_INTERMEDIATE_FIELDS, model_id, "an expert intermediate size"),
         "num_hidden_layers": cfg["num_hidden_layers"],
         "num_experts": num_experts,
-        "num_experts_per_tok": cfg["num_experts_per_tok"],
+        "num_shared_experts": num_shared_experts,
+        "num_experts_per_tok": _resolve_field(cfg, _MOE_TOPK_FIELDS, model_id, "a routed top-k"),
         "num_heads": cfg.get("num_attention_heads", 32),
         "num_kv_heads": cfg.get("num_key_value_heads", cfg.get("num_attention_heads", 32)),
         "head_dim": cfg.get("head_dim", cfg["hidden_size"] // cfg.get("num_attention_heads", 32)),
         "vocab_size": cfg.get("vocab_size", 151936),
-        "bytes_per_param": bytes_per_param,
+        "bytes_per_param": _QUANT_BYTES_PER_PARAM.get(quant_method, 2.0),
     }
     _moe_shape_cache[model_id] = shape
     return shape
@@ -1041,11 +1104,14 @@ def _estimate_moe_expert_weights_gb(shape: dict) -> float:
     moe_intermediate x hidden) + down (hidden x moe_intermediate) per expert, the same
     ~3 x I x H per-expert rule of thumb the bank schema uses, at the checkpoint's own
     native bit-width (bf16 unless it declares a supported lower-precision quantization --
-    see fetch_moe_shape's bytes_per_param). This is the number that matters for
-    --moe-strategy cpu, since that's what has to fit in *host RAM*, not VRAM --
-    deliberately not routed through recommend()'s VRAM-based fit heuristic."""
+    see fetch_moe_shape's bytes_per_param). Shared experts (always active, so always
+    resident regardless of strategy) are counted alongside the routed ones since they
+    cost the same host RAM. This is the number that matters for --moe-strategy cpu,
+    since that's what has to fit in *host RAM*, not VRAM -- deliberately not routed
+    through recommend()'s VRAM-based fit heuristic."""
     per_expert_params = 3 * shape["moe_intermediate_size"] * shape["hidden_size"]
-    total_params = shape["num_hidden_layers"] * shape["num_experts"] * per_expert_params
+    total_experts = shape["num_experts"] + shape.get("num_shared_experts", 0)
+    total_params = shape["num_hidden_layers"] * total_experts * per_expert_params
     return round(total_params * shape.get("bytes_per_param", 2.0) / (1 << 30), 1)
 
 

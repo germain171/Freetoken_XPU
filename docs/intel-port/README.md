@@ -1307,3 +1307,58 @@ entry, by contrast, correctly reports `false`), swept
 warning end-to-end in the browser for both the not-cached and
 already-cached cases, and confirmed a normal supported search result
 (`Qwen2.5-7B-Instruct`) is unaffected.
+
+## Milestone 12 -- DONE: "Find optimal settings" works on any model, not just the catalog
+
+Milestone 11 fixed `fetch_moe_shape()`/`_estimate_moe_expert_weights_gb()`
+for gpt-oss's field names by hand -- correct, but exactly the "we cannot
+build and test each one every time" trap: every new MoE family found via
+search would have needed its own one-off patch. Two changes replace that
+with something that scales:
+
+**Declarative alias tables instead of one-off `.get(a, .get(b))` chains.**
+Fetched real configs for every MoE-relevant architecture this fork actually
+registers (`Qwen/Qwen3-30B-A3B`, `MiniMaxAI/MiniMax-M2`,
+`deepseek-ai/DeepSeek-V3`, `zai-org/GLM-4.5-Air`/`GLM-4.6` -- not guessed)
+and found three more real naming variants beyond gpt-oss's: DeepSeek and
+GLM use `n_routed_experts` (plus `n_shared_experts` for their always-active
+shared experts, now added to the weight-size total since those cost the
+same host RAM as routed ones), and MiniMax uses `mlp_intermediate_size` for
+the expert width where `intermediate_size` is instead its *dense*-path
+width -- using the generic field there would have silently sized MiniMax
+wrong. `fetch_moe_shape()` now resolves every field through an alias tuple
+(`_MOE_EXPERT_COUNT_FIELDS`, `_MOE_INTERMEDIATE_FIELDS`, etc.) with a clear
+`ValueError` naming exactly which aliases it tried when none match, instead
+of a bare `KeyError`. Quantization sizing became a lookup table too
+(`_QUANT_BYTES_PER_PARAM`: mxfp4/nvfp4 ~0.53, fp8 variants 1.0, bf16
+default 2.0) instead of a single `if quant_method == "mxfp4"` special case.
+Adding a new architecture's naming from here is one alias added to one
+tuple, not a new function.
+
+**"Find optimal settings" now appears on Hugging Face search results, not
+just the two curated `MOE_MODEL_CATALOG` entries.** The backend pipeline
+(`fetch_moe_shape`/`_run_find_optimal`/`optimal_configs.json`) was already
+generic per-model-id; the gap was that `search_hub_models()` never told the
+frontend which search results were MoE at all. `expand=["config"]` on the
+Hub's `list_models` turned out to be an unreliable signal for this --
+confirmed empirically: the same query returns `n_routed_experts` for some
+results and omits it for others, so an `is_moe` check against that payload
+alone falsely reported `zai-org/GLM-4.5-Air` as dense. Fixed by probing
+each not-already-ruled-out result with a real `fetch_moe_shape()` call
+(one actual `config.json` fetch, the same accurate parsing used everywhere
+else) -- parallelized across up to 8 threads since these are independent,
+I/O-bound requests with nothing to race on, cutting a 15-result search from
+~11s sequential to well under a second once anything's cached. Every search
+result also now gets a real copy-paste command (merging any already-found
+optimal settings), matching the catalog cards.
+
+Verified for real, on an architecture never touched by this fork's code
+before this test: searched `GLM-4.5-Air`, clicked "Find optimal settings"
+on the un-cataloged Hub result, and it correctly fetched GLM-4.5-Air's real
+shape (128 routed + 1 shared expert, `moe_intermediate_size=1408`, 46
+layers), estimated ~191GB of expert weights at bf16 (GLM-4.5-Air declares
+no quantization), correctly flagged that as not fitting this host's RAM,
+swept anyway for a real number (10.1 tok/s at 12 threads), and persisted
+it -- with the search result immediately showing the measured number, the
+RAM warning, and a disabled download button, all without a single
+line of model-specific code added for this family.

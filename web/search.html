@@ -520,6 +520,12 @@
       if (m.tok_s != null) {
         size.textContent += " · " + m.tok_s + " tok/s decode (benchmarked on your GPU)";
       }
+      if (m.optimal) {
+        var threadIdx = m.optimal.extra_args.indexOf("--moe-cpu-threads");
+        size.textContent += (size.textContent ? " · " : "") + m.optimal.decode_tok_s + " tok/s decode at " +
+          (threadIdx >= 0 ? m.optimal.extra_args[threadIdx + 1] + " CPU threads" : "its found settings") +
+          " (small-scale sweep, this model's real architecture)";
+      }
       info.appendChild(size);
 
       if (m.supported === false) {
@@ -530,6 +536,13 @@
           " isn't supported by this fork's engine -- ft serve would refuse to load it. " +
           "Downloading it would just be wasted bandwidth.";
         info.appendChild(archWarn);
+      } else if (m.optimal && m.optimal.fits_host_ram === false) {
+        var ramWarn = document.createElement("div");
+        ramWarn.className = "model-note";
+        ramWarn.style.color = "var(--bad)";
+        ramWarn.textContent = "~" + m.optimal.expert_weights_gb + " GB of expert weights won't fit in this " +
+          "machine's free host RAM -- downloading and running this model isn't expected to work here.";
+        info.appendChild(ramWarn);
       }
 
       if (m.command) {
@@ -568,15 +581,51 @@
         var btn = document.createElement("button");
         btn.className = "btn";
         btn.textContent = m.supported === false ? "Unsupported architecture" : "Download & Chat";
-        btn.disabled = (!verified && m.fit === "too_large") || m.supported === false;
+        btn.disabled = (!verified && m.fit === "too_large") || m.supported === false ||
+          (m.optimal && m.optimal.fits_host_ram === false);
         btn.addEventListener("click", function () { startFlow(m); });
         actions.appendChild(btn);
+      }
+
+      if (m.is_moe && m.supported !== false) {
+        // Only ever reached for HF search results -- the dense catalog (the other
+        // caller of renderModels) never sets is_moe, and the MoE catalog has its own
+        // renderMoeModels() -- so re-running the search is always the right refresh.
+        var findBtn = document.createElement("button");
+        findBtn.className = "btn ghost";
+        findBtn.textContent = m.optimal ? "Re-run optimal-settings search" : "Find optimal settings";
+        findBtn.addEventListener("click", function () { runFindOptimalSearchResult(m, findBtn); });
+        actions.appendChild(findBtn);
       }
 
       card.appendChild(info);
       card.appendChild(actions);
       target.appendChild(card);
     });
+  }
+
+  async function runFindOptimalSearchResult(model, btnEl) {
+    var original = btnEl.textContent;
+    btnEl.disabled = true;
+    btnEl.textContent = "Searching…";
+    try {
+      var startRes = await fetch(API + "/api/find_optimal/start", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model_id: model.id }),
+      }).then(function (r) { return r.json(); });
+      var jobId = startRes.job_id;
+      while (true) {
+        await sleep(2000);
+        var job = await fetch(API + "/api/find_optimal/" + jobId).then(function (r) { return r.json(); });
+        btnEl.textContent = "Searching… (" + (job.log || []).length + ")";
+        if (job.status === "done" || job.status === "error") break;
+      }
+      await runSearch();
+    } catch (err) {
+      btnEl.textContent = "Search failed";
+      setTimeout(function () { btnEl.textContent = original; btnEl.disabled = false; }, 2000);
+      return;
+    }
+    btnEl.disabled = false;
   }
 
   async function loadMoeModels() {
