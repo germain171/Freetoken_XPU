@@ -1,0 +1,20 @@
+{
+  "Intel(R) Arc(TM) Pro B60 Graphics": {
+    "Qwen/Qwen3-Coder-30B-A3B-Instruct": {
+      "extra_args": [
+        "--moe-strategy",
+        "cpu",
+        "--moe-cpu-threads",
+        "6"
+      ],
+      "decode_tok_s": 26.2,
+      "expert_weights_gb": 54.0,
+      "fits_host_ram": false,
+      "swept_shape": {
+        "layers": 4,
+        "experts": 8
+      },
+      "found_at": "2026-09-18T13:32:58Z"
+    }
+  }
+}
