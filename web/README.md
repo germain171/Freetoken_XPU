@@ -7,7 +7,11 @@ Three pages, one shared backend (`launcher.py`), linked by a nav bar on each:
   (docs/intel-port/README.md, Milestones 6-9). Measurement only, no launching.
 - **`search.html`** — the recommended-models catalog (filterable by fit), Hugging Face
   search, the MoE model list, and the actual download/launch flow. `index.html`
-  redirects here.
+  redirects here. A search result whose repo is GGUF-only gets a "Choose a quant"
+  picker instead of a single download button, and is served by `llama-server`
+  (installed separately, docs/intel-port/README.md Milestone 14) rather than
+  `ft serve` -- `launcher.py` runs exactly one of the two at a time, whichever
+  the currently-open model needs, and tears the other down first.
 - **`chat.html`** — a self-contained chat UI (no build step, no dependencies) that talks
   directly to `ft serve`'s OpenAI-compatible API (`/v1/models`, `/v1/chat/completions`,
   streaming). Built as the first GUI front end for this Intel-port fork; see

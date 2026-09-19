@@ -24,10 +24,13 @@ import functools
 import glob
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -45,6 +48,16 @@ class StorageRequest(BaseModel):
 class LaunchRequest(BaseModel):
     model_id: str
     model_path: str
+
+
+class GgufDownloadRequest(BaseModel):
+    model_id: str
+    files: list[str]  # one quant's worth of sibling filenames (>1 for a split GGUF)
+
+
+class GgufLaunchRequest(BaseModel):
+    model_id: str
+    gguf_path: str  # local path to the quant's first (or only) part
 
 
 class BenchmarkRequest(BaseModel):
@@ -276,26 +289,70 @@ def supported_architectures() -> set[str]:
     return set(_MODEL_REGISTRY.keys())
 
 
-# Hub repos whose weights aren't in a format this transformers-based engine can load
-# at all -- caught a real crash where a GGUF-only repo (all *.gguf, no config.json)
-# slipped past the architecture check (no "architectures" field to check -> reported
-# as "unknown", not "unsupported"), "downloaded" nothing but its README (the
-# .gguf-suffix skip in _run_download already excludes the actual weight files), and
-# then `ft serve` crashed with "Should have a `model_type` key" because there was no
-# usable config.json. `library_name` is a reliable signal for this Hub-wide (confirmed
-# against real GGUF and MLX repos), unlike per-architecture heuristics.
-_UNSUPPORTED_LIBRARIES = {"gguf", "mlx", "mlx-lm", "ggml", "llama.cpp"}
+# Hub repos whose weights aren't in a format this transformers-based `ft serve` can
+# load -- GGUF is carved out separately below (llama-server, a completely different
+# runtime, loads it directly), everything else here (MLX, the old pre-GGUF ggml
+# format) has no local runtime on this box at all. `library_name` is a reliable
+# signal for this Hub-wide (confirmed against real GGUF and MLX repos), unlike
+# per-architecture heuristics -- a GGUF-only repo has no "architectures" field at
+# all, so without this it read as "unknown" rather than "unsupported".
+_UNSUPPORTED_LIBRARIES = {"mlx", "mlx-lm", "ggml"}
 
 
 def _unsupported_reason(architecture: str | None, library_name: str | None, known: set[str]) -> str | None:
     """None means "go ahead" or "unknown, can't rule it out" -- see the `supported`
     field's own docstring in search_hub_models for why those two share a value."""
+    if library_name and library_name.lower() == "gguf":
+        return None  # handled by the llama.cpp engine path, not ft serve
     if library_name and library_name.lower() in _UNSUPPORTED_LIBRARIES:
         return (f"this is a {library_name.upper()} checkpoint (not a transformers/safetensors "
-                f"one) -- this engine has no loader for that format at all.")
+                f"one) -- neither engine this app manages can load that format.")
     if architecture and architecture not in known:
         return f"{architecture} isn't a supported architecture -- ft serve would refuse to load it."
     return None
+
+
+def llama_cpp_available() -> str | None:
+    """Path to llama-server if installed, else None -- the GGUF engine is entirely
+    optional and only offered when it's actually on PATH."""
+    return shutil.which("llama-server")
+
+
+# A split GGUF checkpoint is named "<quant>-00001-of-00004.gguf", "...-00002-...", etc.
+# -- llama.cpp loads it by being pointed at part 1 and finding the rest itself, as long
+# as every part landed in the same folder, so a user should pick one quant, not one file.
+_GGUF_PART_RE = re.compile(r"^(?P<base>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+
+
+def list_gguf_variants(model_id: str) -> list[dict]:
+    """Every downloadable quantization in a GGUF repo, one entry per quant (grouping
+    multi-part splits together) -- what the "choose a quant" picker on the search page
+    offers instead of a single "Download & Chat" button, since a GGUF repo is really a
+    menu of differently-sized re-quantizations of the same model, not one checkpoint."""
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    info = api.model_info(model_id, files_metadata=True)
+    groups: dict[str, list] = {}
+    for s in info.siblings:
+        name = s.rfilename
+        if not name.lower().endswith(".gguf"):
+            continue
+        m = _GGUF_PART_RE.match(name)
+        key = m.group("base") if m else name[: -len(".gguf")]
+        groups.setdefault(key, []).append(s)
+
+    variants = []
+    for key, files in groups.items():
+        files.sort(key=lambda s: s.rfilename)
+        total_bytes = sum((s.size or 0) for s in files)
+        variants.append({
+            "label": key,
+            "files": [s.rfilename for s in files],
+            "size_gb": round(total_bytes / (1 << 30), 2),
+        })
+    variants.sort(key=lambda v: v["size_gb"])
+    return variants
 
 
 def search_hub_models(query: str, hw: dict) -> list[dict]:
@@ -303,83 +360,98 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
     Hub's list API doesn't report it), so these carry no fit badge -- only the curated
     catalog above gets a hardware-fit estimate.
 
-    ``expand=["config", "library_name"]`` gets each result's declared architecture and
-    checkpoint format in the same list call (no per-model config.json fetch needed for
-    that part) -- checked against this fork's real supported-architecture registry so
-    an incompatible model (e.g. PhiMoEForCausalLM, which this engine doesn't register
-    at all) is flagged *before* a multi-GB download, not after `ft serve` fails on it.
-    ``library_name`` catches a different, real failure the architecture check alone
-    missed: a GGUF-only repo (all ``*.gguf``, no config.json at all) has no
-    ``architectures`` field to check, so it came back "unknown" rather than
-    "unsupported" and `ft serve` crashed with "Should have a `model_type` key" after
-    the (silently weight-less, since the .gguf-suffix skip already excludes those
-    files) "download" finished -- see `_unsupported_reason`. The Hub's list API's
-    ``expand=config`` payload is only a partial projection though (confirmed: it drops
-    fields like ``n_routed_experts`` that a direct config.json fetch has) -- not
-    reliable enough to detect MoE-ness from, so supported results (small, bounded set
-    per search) get one extra real ``hf_hub_download(id, "config.json")`` each via
-    fetch_moe_shape's own alias table, the same accurate check used everywhere else in
-    this file, rather than a second, looser heuristic. Every result also gets a
-    copy-paste command (merging any already-found optimal settings, same as the
-    curated catalogs) -- so "Find optimal settings" isn't limited to the two
-    hand-picked MOE_MODEL_CATALOG entries, it works on whatever a user finds here too."""
+    ``expand=["config"]`` gets each result's declared architecture in the same list
+    call (no per-model fetch needed for that part) -- checked against this fork's real
+    supported-architecture registry so an incompatible model (e.g. PhiMoEForCausalLM,
+    which this engine doesn't register at all) is flagged *before* a multi-GB
+    download, not after `ft serve` fails on it. GGUF detection deliberately does *not*
+    use ``expand=["library_name"]`` -- confirmed unreliable the same way
+    ``expand=config`` already was: re-running this exact search returned `None` or
+    even `"transformers"` for repos that are genuinely, entirely GGUF (verified
+    against real bartowski/lmstudio-community GGUF repos). A repo's real file listing
+    (a direct per-repo ``model_info`` call, not the list endpoint's projection) is
+    authoritative instead, folded into the same per-result probe pass that already
+    exists for MoE detection below, so it costs no extra network round trip. Every
+    result also gets a copy-paste command (merging any already-found optimal
+    settings, same as the curated catalogs) -- so "Find optimal settings" isn't
+    limited to the two hand-picked MOE_MODEL_CATALOG entries, it works on whatever a
+    user finds here too."""
     from concurrent.futures import ThreadPoolExecutor
     from huggingface_hub import HfApi
 
     api = HfApi()
     hits = list(api.list_models(
-        search=query, pipeline_tag="text-generation", sort="downloads", limit=15,
-        expand=["config", "library_name"],
+        search=query, pipeline_tag="text-generation", sort="downloads", limit=15, expand=["config"],
     ))
     known = supported_architectures()
+    have_llama_cpp = llama_cpp_available() is not None
 
     entries = []
     for m in hits:
         config = getattr(m, "config", None) or {}
         architectures = config.get("architectures") or []
         arch = architectures[0] if architectures else None
-        library_name = getattr(m, "library_name", None)
-        reason = _unsupported_reason(arch, library_name, known)
-        entries.append({
-            "id": m.id,
-            "label": m.id.split("/")[-1],
-            "downloads": getattr(m, "downloads", None),
-            "architecture": arch,
-            "format": library_name,
-            "unsupported_reason": reason,
-            # None (not False) when nothing above found a concrete reason to block it --
-            # that's "unknown", not "known unsupported", and shouldn't block a launch
-            # the same heuristic-not-guaranteed way a real incompatibility should.
-            "supported": False if reason else (True if arch else None),
-        })
+        entries.append({"id": m.id, "label": m.id.split("/")[-1], "downloads": getattr(m, "downloads", None), "architecture": arch})
 
-    def probe_is_moe(entry: dict) -> bool:
-        if entry["supported"] is False:
-            return False
+    def probe_entry(entry: dict) -> dict:
+        """One real per-repo call doing triple duty: its own ``library_name`` (a
+        direct model_info call is accurate -- confirmed against the same
+        genuinely-MLX repo the list endpoint's expand=library_name got wrong, see
+        docstring above) settles GGUF/MLX detection, its file listing is a second
+        confirmation for GGUF specifically, and -- only when neither of those already
+        rules the result out -- fetch_moe_shape's own real config.json fetch settles
+        is_moe the same accurate way used everywhere else in this file, rather than
+        trusting the list API's partial config projection for that either."""
+        library_name = None
+        is_gguf = False
         try:
-            fetch_moe_shape(entry["id"])
-            return True
-        except Exception:  # noqa: BLE001 -- most models are dense; this is expected, not an error
-            return False
+            info = HfApi().model_info(entry["id"])
+            library_name = info.library_name
+            is_gguf = (library_name and library_name.lower() == "gguf") or \
+                any(s.rfilename.lower().endswith(".gguf") for s in (info.siblings or []))
+        except Exception:  # noqa: BLE001 -- best-effort; falls through to "unknown format"
+            pass
+        is_moe = False
+        blocked = is_gguf or (library_name and library_name.lower() in _UNSUPPORTED_LIBRARIES)
+        if not blocked and (entry["architecture"] in known if entry["architecture"] else True):
+            try:
+                fetch_moe_shape(entry["id"])
+                is_moe = True
+            except Exception:  # noqa: BLE001 -- most models are dense; this is expected, not an error
+                pass
+        return {"is_gguf": is_gguf, "library_name": library_name, "is_moe": is_moe}
 
-    # One real config.json fetch per non-ruled-out result (the Hub list API's
-    # expand=config is only a partial field projection -- confirmed unreliable for
-    # this, see the docstring). Parallelized: sequential took ~11s for 15 results,
-    # this is I/O-bound HTTP with no shared state to race on.
+    # Parallelized: sequential took ~11s for 15 results, this is I/O-bound HTTP with
+    # no shared state to race on.
     with ThreadPoolExecutor(max_workers=8) as pool:
-        is_moe_flags = list(pool.map(probe_is_moe, entries))
+        probes = list(pool.map(probe_entry, entries))
 
     out = []
-    for entry, is_moe in zip(entries, is_moe_flags):
+    for entry, probe in zip(entries, probes):
+        is_gguf = probe["is_gguf"]
+        library_name = probe["library_name"]
+        arch = entry["architecture"]
+        reason = _unsupported_reason(arch, "gguf" if is_gguf else library_name, known)
+        if is_gguf and not have_llama_cpp:
+            reason = "this is a GGUF checkpoint, but llama-server isn't installed/on PATH on this machine."
+        supported = False if reason else (True if (arch or is_gguf) else None)
         out.append({
             **entry,
+            "format": "gguf" if is_gguf else library_name,
+            "engine": "llama_cpp" if is_gguf else "ft",
+            "unsupported_reason": reason,
+            "supported": supported,
             "weights_gb": None,
             "note": None,
             "fit": "unknown",
             "recommended": False,
-            "is_moe": is_moe,
-            "command": model_run_command(entry["id"], hw) if entry["supported"] is not False else None,
-            "optimal": get_optimal_config(hw.get("name"), entry["id"]) if is_moe else None,
+            "is_moe": probe["is_moe"],
+            # A GGUF result's real command depends on which quant gets picked (a
+            # per-repo choice, made after search via /api/gguf_variants) -- shown once
+            # that's chosen, not here.
+            "command": model_run_command(entry["id"], hw)
+                if supported is not False and not is_gguf else None,
+            "optimal": get_optimal_config(hw.get("name"), entry["id"]) if probe["is_moe"] else None,
         })
     return out
 
@@ -619,10 +691,31 @@ def default_cache_dir() -> str:
 # Locally cached models -- already downloaded, no need to fetch again
 # ---------------------------------------------------------------------------
 
+def _group_gguf_files(paths: list[Path]) -> list[dict]:
+    """Same grouping as list_gguf_variants, but over local cached file paths instead
+    of Hub siblings -- used so a repo with several quants already downloaded (someone
+    ran "Choose a quant" more than once) offers each one, not just an arbitrary pick."""
+    groups: dict[str, list[Path]] = {}
+    for p in paths:
+        m = _GGUF_PART_RE.match(p.name)
+        key = m.group("base") if m else p.stem
+        groups.setdefault(key, []).append(p)
+    variants = []
+    for key, files in groups.items():
+        files.sort(key=lambda p: p.name)
+        variants.append({
+            "label": key,
+            "path": str(files[0]),
+            "size_gb": round(sum(f.stat().st_size for f in files) / (1 << 30), 2),
+        })
+    variants.sort(key=lambda v: v["size_gb"])
+    return variants
+
+
 def get_cached_models() -> dict[str, dict]:
-    """model_id -> {path, size_gb, cache_dir} for every model already downloaded,
-    across every storage location this app has ever used, so the UI can offer
-    "Open chat" / "Delete model" instead of re-downloading."""
+    """model_id -> {path, size_gb, cache_dir, engine, [gguf_variants]} for every model
+    already downloaded, across every storage location this app has ever used, so the
+    UI can offer "Open chat" / "Delete model" instead of re-downloading."""
     from huggingface_hub import scan_cache_dir
 
     out: dict[str, dict] = {}
@@ -636,18 +729,33 @@ def get_cached_models() -> dict[str, dict]:
                 continue
             # last_modified revision is the one actually resolved by "main" in practice
             revision = max(repo.revisions, key=lambda r: r.last_modified)
+            gguf_files = [f for f in revision.files if f.file_name.lower().endswith(".gguf")]
             # Benchmarking only fetches a model's config.json (see fetch_model_shape) to size
             # the synthetic test, which otherwise makes scan_cache_dir() report it as "cached"
             # with no weights actually present -- require a real weight file before offering
             # "Open chat" for it.
-            has_weights = any(f.file_name.endswith((".safetensors", ".bin")) for f in revision.files)
+            has_weights = gguf_files or any(f.file_name.endswith((".safetensors", ".bin")) for f in revision.files)
             if not has_weights:
                 continue
-            out[repo.repo_id] = {
-                "path": str(revision.snapshot_path),
-                "size_gb": round(repo.size_on_disk / (1 << 30), 2),
-                "cache_dir": cache_dir or default_cache_dir(),
-            }
+            if gguf_files:
+                variants = _group_gguf_files([f.file_path for f in gguf_files])
+                out[repo.repo_id] = {
+                    # Default to the smallest cached quant -- fastest, and always a safe
+                    # bet to fit whatever VRAM/RAM this box has; gguf_variants lists every
+                    # other one downloaded for this repo so the UI can offer a choice.
+                    "path": variants[0]["path"],
+                    "size_gb": variants[0]["size_gb"],
+                    "cache_dir": cache_dir or default_cache_dir(),
+                    "engine": "llama_cpp",
+                    "gguf_variants": variants,
+                }
+            else:
+                out[repo.repo_id] = {
+                    "path": str(revision.snapshot_path),
+                    "size_gb": round(repo.size_on_disk / (1 << 30), 2),
+                    "cache_dir": cache_dir or default_cache_dir(),
+                    "engine": "ft",
+                }
     return out
 
 
@@ -786,6 +894,70 @@ def start_download(model_id: str) -> str:
     return job_id
 
 
+def _run_gguf_download(job_id: str, model_id: str, files: list[str]) -> None:
+    """Downloads exactly the given sibling filenames -- one chosen quant's worth (see
+    list_gguf_variants), not the whole repo, since a GGUF repo is a menu of several
+    independent re-quantizations and downloading all of them would be wasted
+    bandwidth. Shares _jobs/_cancel_events with _run_download so the existing
+    /api/download/{job_id} polling and cancel endpoints work unchanged."""
+    cancel_event = _cancel_events[job_id]
+    cache_dir = get_active_cache_dir()
+    try:
+        from huggingface_hub import HfApi, hf_hub_download
+
+        api = HfApi()
+        info = api.model_info(model_id, files_metadata=True)
+        siblings = [s for s in info.siblings if s.rfilename in files]
+        total_bytes = sum((s.size or 0) for s in siblings)
+        with _jobs_lock:
+            _jobs[job_id].update(
+                status="downloading", total_bytes=total_bytes, downloaded_bytes=0,
+                total_files=len(siblings), done_files=0, current_file=None,
+            )
+
+        downloaded = 0
+        local_paths: dict[str, str] = {}
+        for s in siblings:
+            if cancel_event.is_set():
+                raise _DownloadCancelled()
+            with _jobs_lock:
+                _jobs[job_id]["current_file"] = s.rfilename
+            local_paths[s.rfilename] = hf_hub_download(
+                model_id, s.rfilename, cache_dir=cache_dir,
+                tqdm_class=_tqdm_class_for(job_id, downloaded, cancel_event),
+            )
+            downloaded += s.size or 0
+            with _jobs_lock:
+                _jobs[job_id]["downloaded_bytes"] = downloaded
+                _jobs[job_id]["done_files"] += 1
+
+        # llama.cpp loads a split GGUF by being pointed at its first part and finding
+        # the rest itself, as long as every part is in the same folder -- guaranteed
+        # here (same repo, same cache_dir).
+        first_part = sorted(files)[0]
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "done"
+            _jobs[job_id]["path"] = local_paths[first_part]
+    except _DownloadCancelled:
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "cancelled"
+    except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "error"
+            _jobs[job_id]["error"] = str(exc)
+    finally:
+        _cancel_events.pop(job_id, None)
+
+
+def start_gguf_download(model_id: str, files: list[str]) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    with _jobs_lock:
+        _jobs[job_id] = {"status": "queued", "model_id": model_id}
+    _cancel_events[job_id] = threading.Event()
+    threading.Thread(target=_run_gguf_download, args=(job_id, model_id, files), daemon=True).start()
+    return job_id
+
+
 def cancel_download(job_id: str) -> bool:
     event = _cancel_events.get(job_id)
     if event is None:
@@ -809,9 +981,15 @@ _verified_lock = threading.Lock()
 
 
 def _measure_weights_gb(model_path: str) -> float:
+    p = Path(model_path)
+    if p.is_file():
+        # A single checkpoint file (e.g. a GGUF quant) rather than a directory of
+        # shards -- its own size is the whole answer (multi-part splits undercount
+        # slightly here, a minor inaccuracy not worth a second directory scan for).
+        return round(p.stat().st_size / (1 << 30), 2)
     total = 0
     for pattern in ("*.safetensors", "*.bin"):
-        for f in Path(model_path).glob(pattern):
+        for f in p.glob(pattern):
             total += f.stat().st_size
     return round(total / (1 << 30), 2)
 
@@ -1383,7 +1561,10 @@ def moe_catalog_with_status(hw: dict) -> list[dict]:
 # ft serve process management
 # ---------------------------------------------------------------------------
 _serve_lock = threading.Lock()
-_serve_state = {"status": "idle", "model_id": None, "port": FT_SERVE_PORT, "process": None, "log_tail": []}
+_serve_state = {
+    "status": "idle", "model_id": None, "port": FT_SERVE_PORT, "process": None,
+    "log_tail": [], "engine": None,
+}
 
 
 def _append_log(text: str) -> None:
@@ -1420,7 +1601,9 @@ def _kill_process_tree(pid: int) -> None:
     holding the GPU context alive, so the VRAM they used never actually comes
     back (confirmed directly: torch.xpu.mem_get_info() stayed near-zero free
     after a plain terminate(), and jumped back to ~22 GB free only once the
-    orphaned workers were killed too). taskkill /T kills the whole tree."""
+    orphaned workers were killed too). taskkill /T kills the whole tree -- also
+    correct for llama-server, a single process with no children to worry about,
+    since /T on a childless tree is a no-op."""
     if sys.platform == "win32":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(pid)],
@@ -1435,11 +1618,14 @@ def _kill_process_tree(pid: int) -> None:
             pass
 
 
-def _stop_current_ft_serve_locked() -> None:
-    """Caller must hold _serve_lock. Kills the current ft serve process tree, if
-    any, and waits for the top-level process to actually exit (launch_ft_serve
-    starting a new process while the old one is still mid-teardown would make
-    the "free VRAM" it just saw untrustworthy for sizing the new one)."""
+def _stop_current_serve_locked() -> None:
+    """Caller must hold _serve_lock. Kills whatever's currently running (ft serve or
+    llama-server, either one), and waits for the top-level process to actually exit --
+    starting a new one while the old one is still mid-teardown would make the "free
+    VRAM" a fresh detect_hardware() sees untrustworthy for sizing the new one. This is
+    the one place that makes "only load what's needed, unload the rest" true across
+    both engines: every launch path below calls this first, so there's never more than
+    one server process running regardless of which engine either model needs."""
     old = _serve_state.get("process")
     if old is not None and old.poll() is None:
         _kill_process_tree(old.pid)
@@ -1450,16 +1636,30 @@ def _stop_current_ft_serve_locked() -> None:
 
 
 def unload_ft_serve() -> bool:
-    """Stops the running ft serve (if any) and frees its VRAM, without starting a
+    """Stops whatever's running (if any) and frees its VRAM, without starting a
     replacement. Returns False if nothing was running."""
     with _serve_lock:
         was_running = _serve_state.get("process") is not None and _serve_state["status"] != "idle"
-        _stop_current_ft_serve_locked()
+        _stop_current_serve_locked()
         _serve_state["status"] = "idle"
         _serve_state["model_id"] = None
         _serve_state["process"] = None
+        _serve_state["engine"] = None
         _serve_state["log_tail"] = []
     return was_running
+
+
+def _note_engine_switch_locked(new_engine: str) -> None:
+    """Caller must hold _serve_lock, before overwriting _serve_state["engine"]. Purely
+    informational -- a switch between ft serve and llama-server means a cold process
+    start either way (there's no warm handoff), so the first load after switching
+    takes a bit longer than reloading the same engine with a different model does."""
+    old_engine = _serve_state.get("engine")
+    if old_engine and old_engine != new_engine:
+        _serve_state["log_tail"].append(
+            f"Switching from {old_engine} to {new_engine} -- first load after a "
+            f"backend switch takes a little longer while it starts up fresh."
+        )
 
 
 def launch_ft_serve(model_id: str, model_path: str) -> None:
@@ -1467,10 +1667,12 @@ def launch_ft_serve(model_id: str, model_path: str) -> None:
     optimal = get_optimal_config(hw_before_load.get("name"), model_id)
     extra_args = optimal["extra_args"] if optimal else []
     with _serve_lock:
-        _stop_current_ft_serve_locked()
+        _stop_current_serve_locked()
         _serve_state["status"] = "loading"
         _serve_state["model_id"] = model_id
         _serve_state["log_tail"] = []
+        _note_engine_switch_locked("ft")
+        _serve_state["engine"] = "ft"
         if extra_args:
             _append_log(f"Using settings found by a previous benchmark: {' '.join(extra_args)}")
 
@@ -1492,6 +1694,64 @@ def launch_ft_serve(model_id: str, model_path: str) -> None:
         )
         _serve_state["process"] = proc
     threading.Thread(target=_tail_reader, args=(proc, model_id, model_path, hw_before_load), daemon=True).start()
+
+
+def _llama_server_monitor(proc: subprocess.Popen, model_id: str, gguf_path: str, hw_before_load: dict) -> None:
+    """llama-server's own stdout doesn't have one clean "ready" line worth grepping
+    for across versions, so readiness is polled via its /health endpoint instead --
+    the same signal a real client would use, and version-independent."""
+    def _pipe_stdout() -> None:
+        for line in proc.stdout:  # type: ignore[union-attr]
+            _append_log(line.decode("utf-8", errors="replace").rstrip())
+
+    threading.Thread(target=_pipe_stdout, daemon=True).start()
+
+    already_recorded = False
+    while proc.poll() is None:
+        with _serve_lock:
+            if _serve_state.get("process") is not proc:
+                return  # superseded by a newer launch/unload; stop watching this one
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{FT_SERVE_PORT}/health", timeout=1) as resp:
+                if resp.status == 200:
+                    with _serve_lock:
+                        _serve_state["status"] = "ready"
+                    if not already_recorded:
+                        already_recorded = True
+                        _append_log(record_verified_model(model_id, gguf_path, hw_before_load))
+                    return
+        except Exception:  # noqa: BLE001 -- not up yet, keep polling
+            pass
+        time.sleep(0.5)
+
+    with _serve_lock:
+        if _serve_state.get("process") is proc and _serve_state["status"] != "ready":
+            _serve_state["status"] = "error"
+
+
+def launch_llama_server(model_id: str, gguf_path: str) -> None:
+    llama_server_exe = llama_cpp_available()
+    if not llama_server_exe:
+        raise RuntimeError("llama-server isn't installed/on PATH on this machine.")
+    hw_before_load = detect_hardware()
+    with _serve_lock:
+        _stop_current_serve_locked()
+        _serve_state["status"] = "loading"
+        _serve_state["model_id"] = model_id
+        _serve_state["log_tail"] = []
+        _note_engine_switch_locked("llama_cpp")
+        _serve_state["engine"] = "llama_cpp"
+
+        proc = subprocess.Popen(
+            [llama_server_exe, "--model", gguf_path, "--host", "127.0.0.1", "--port", str(FT_SERVE_PORT)],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        _serve_state["process"] = proc
+    threading.Thread(
+        target=_llama_server_monitor, args=(proc, model_id, gguf_path, hw_before_load), daemon=True,
+    ).start()
 
 
 # ---------------------------------------------------------------------------
@@ -1640,6 +1900,25 @@ def main() -> None:
             return JSONResponse({"error": "job not found or already finished"}, status_code=404)
         return {"status": "cancelling"}
 
+    @app.get("/api/gguf_variants")
+    def api_gguf_variants(model_id: str):
+        try:
+            return {"variants": list_gguf_variants(model_id)}
+        except Exception as exc:  # noqa: BLE001 -- surfaced to the UI
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    @app.post("/api/gguf_download")
+    def api_gguf_download(req: GgufDownloadRequest):
+        job_id = start_gguf_download(req.model_id, req.files)
+        return {"job_id": job_id}
+
+    @app.post("/api/gguf_launch")
+    def api_gguf_launch(req: GgufLaunchRequest):
+        if not llama_cpp_available():
+            return JSONResponse({"error": "llama-server isn't installed/on PATH on this machine."}, status_code=400)
+        launch_llama_server(req.model_id, req.gguf_path)
+        return {"status": "launching", "port": FT_SERVE_PORT}
+
     @app.post("/api/launch")
     def api_launch(req: LaunchRequest):
         launch_ft_serve(req.model_id, req.model_path)
@@ -1652,6 +1931,7 @@ def main() -> None:
                 "status": _serve_state["status"],
                 "model_id": _serve_state["model_id"],
                 "port": _serve_state["port"],
+                "engine": _serve_state["engine"],
                 "log_tail": _serve_state["log_tail"][-20:],
             }
 

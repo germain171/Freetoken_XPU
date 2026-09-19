@@ -267,6 +267,16 @@
   .storage-note.error { color: var(--bad); }
   .storage-note.good { color: var(--good); }
 
+  /* ---- GGUF quant picker ---- */
+  .gguf-picker { display: none; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .gguf-picker.open { display: flex; }
+  .gguf-variant-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: var(--radius-sm);
+    background: var(--glass-fill-strong); border: 1px solid var(--glass-border);
+    font-size: 12px;
+  }
+
   @media (max-width: 480px) {
     .model-card { flex-direction: column; align-items: stretch; }
     .btn { width: 100%; }
@@ -400,6 +410,7 @@
   var recommendationsCache = []; // last /api/recommendations response
   var currentFilter = "all";
   var currentDownloadJobId = null;
+  var ggufVariantsCache = {}; // model id -> variants list from /api/gguf_variants, fetched once per page load
 
   var els = {
     modelList: document.getElementById("modelList"),
@@ -661,6 +672,25 @@
         delBtn.textContent = "Delete model";
         delBtn.addEventListener("click", function () { deleteModel(m); });
         actions.appendChild(delBtn);
+
+        if (cached.engine === "llama_cpp" && cached.gguf_variants && cached.gguf_variants.length > 1) {
+          var variantNote = document.createElement("div");
+          variantNote.className = "model-note";
+          variantNote.textContent = cached.gguf_variants.length + " quants downloaded for this model -- " +
+            "opening the smallest (" + cached.gguf_variants[0].label + ").";
+          info.appendChild(variantNote);
+        }
+      } else if (m.engine === "llama_cpp" && m.supported !== false) {
+        // GGUF repos are a menu of independent re-quantizations, not one checkpoint --
+        // pick one before downloading anything, unlike the single-file ft serve flow.
+        var picker = document.createElement("div");
+        picker.className = "gguf-picker";
+        var pickBtn = document.createElement("button");
+        pickBtn.className = "btn ghost";
+        pickBtn.textContent = "Choose a quant…";
+        pickBtn.addEventListener("click", function () { toggleGgufPicker(m, picker); });
+        actions.appendChild(pickBtn);
+        info.appendChild(picker);
       } else {
         var btn = document.createElement("button");
         btn.className = "btn";
@@ -686,6 +716,139 @@
       card.appendChild(actions);
       target.appendChild(card);
     });
+  }
+
+  async function toggleGgufPicker(model, container) {
+    if (container.classList.contains("open")) {
+      container.classList.remove("open");
+      container.innerHTML = "";
+      return;
+    }
+    container.classList.add("open");
+    container.innerHTML = '<div class="empty-note">Loading quants…</div>';
+    try {
+      var variants = ggufVariantsCache[model.id];
+      if (!variants) {
+        var res = await fetch(API + "/api/gguf_variants?model_id=" + encodeURIComponent(model.id));
+        var data = await res.json();
+        if (data.error) throw new Error(data.error);
+        variants = data.variants || [];
+        ggufVariantsCache[model.id] = variants;
+      }
+      container.innerHTML = "";
+      if (!variants.length) {
+        container.innerHTML = '<div class="empty-note">No .gguf files found in this repo.</div>';
+        return;
+      }
+      variants.forEach(function (v) {
+        var row = document.createElement("div");
+        row.className = "gguf-variant-row";
+        var label = document.createElement("span");
+        label.className = "mono";
+        label.textContent = v.label + " · ~" + v.size_gb + " GB";
+        var dlBtn = document.createElement("button");
+        dlBtn.className = "btn ghost";
+        dlBtn.textContent = "Download & Chat";
+        dlBtn.addEventListener("click", function () { startGgufFlow(model, v); });
+        row.appendChild(label);
+        row.appendChild(dlBtn);
+        container.appendChild(row);
+      });
+    } catch (err) {
+      container.innerHTML = '<div class="empty-note">' + err.message + '</div>';
+    }
+  }
+
+  async function startGgufFlow(model, variant) {
+    els.hwSection.style.display = "none";
+    els.modelSection.style.display = "none";
+    els.moeSection.style.display = "none";
+    els.searchSection.style.display = "none";
+    els.progressPanel.classList.add("open");
+    els.progressModelName.textContent = model.label + " (" + variant.label + ")";
+    els.logBox.textContent = "";
+    setStep(els.stepDownload, "active");
+    setStep(els.stepLaunch, "");
+    setStep(els.stepReady, "");
+    els.dlProgress.classList.add("visible");
+    els.dlProgressFill.style.width = "0%";
+    els.dlProgressLabel.textContent = "";
+
+    currentDownloadJobId = null;
+    els.cancelBtn.textContent = "Cancel download";
+
+    try {
+      var dl = await fetch(API + "/api/gguf_download", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id, files: variant.files }),
+      }).then(function (r) { return r.json(); });
+      currentDownloadJobId = dl.job_id;
+
+      var ggufPath = null;
+      var wasCancelled = false;
+      log("Downloading " + variant.label + " (~" + variant.size_gb + " GB) …");
+      while (true) {
+        await sleep(700);
+        var status = await fetch(API + "/api/download/" + dl.job_id).then(function (r) { return r.json(); });
+        if (status.status === "error") throw new Error(status.error || "download failed");
+        if (status.status === "cancelled") { wasCancelled = true; break; }
+        if (status.total_bytes) {
+          var pct = Math.min(100, (status.downloaded_bytes / status.total_bytes) * 100);
+          els.dlProgressFill.style.width = pct.toFixed(1) + "%";
+          var gbDone = (status.downloaded_bytes / (1 << 30)).toFixed(2);
+          var gbTotal = (status.total_bytes / (1 << 30)).toFixed(2);
+          els.dlProgressLabel.textContent = gbDone + " / " + gbTotal + " GB" +
+            (status.current_file ? "  ·  " + status.current_file : "") +
+            "  (" + (status.done_files || 0) + "/" + status.total_files + " files)";
+        }
+        if (status.status === "done") { ggufPath = status.path; break; }
+      }
+      currentDownloadJobId = null;
+      if (wasCancelled) {
+        log("Download cancelled.");
+        showModelPicker();
+        return;
+      }
+      els.cancelBtn.textContent = "Back to models";
+      els.dlProgressFill.style.width = "100%";
+      els.dlProgress.classList.remove("visible");
+      setStep(els.stepDownload, "done");
+      log("Download complete: " + ggufPath);
+
+      setStep(els.stepLaunch, "active");
+      log("Starting llama-server…");
+      var launchRes = await fetch(API + "/api/gguf_launch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: model.id, gguf_path: ggufPath }),
+      }).then(function (r) { return r.json(); });
+      if (launchRes && launchRes.error) throw new Error(launchRes.error);
+
+      setStep(els.stepLaunch, "done");
+      setStep(els.stepReady, "active");
+
+      var lastLogLen = 0;
+      while (true) {
+        await sleep(1000);
+        var ls = await fetch(API + "/api/launch/status").then(function (r) { return r.json(); });
+        var tail = ls.log_tail || [];
+        for (var i = lastLogLen; i < tail.length; i++) log(tail[i]);
+        lastLogLen = tail.length;
+        if (ls.status === "ready") break;
+        if (ls.status === "error") throw new Error("llama-server failed to start -- see log above");
+      }
+      setStep(els.stepReady, "done");
+      log("Ready. Opening chat…");
+      await sleep(500);
+      window.location.href = "chat.html";
+    } catch (err) {
+      currentDownloadJobId = null;
+      els.cancelBtn.textContent = "Back to models";
+      log("ERROR: " + err.message);
+      els.dlProgress.classList.remove("visible");
+      var failing = els.stepReady.classList.contains("active") ? els.stepReady
+        : (els.stepLaunch.classList.contains("active") ? els.stepLaunch : els.stepDownload);
+      setStep(failing, "error");
+    }
   }
 
   async function runFindOptimalSearchResult(model, btnEl) {
@@ -927,13 +1090,17 @@
     els.dlProgress.classList.remove("visible");
     els.cancelBtn.textContent = "Back to models";
 
+    var isLlama = cached.engine === "llama_cpp";
     try {
       log("Model already downloaded: " + cached.path);
-      log("Starting ft serve…");
-      await fetch(API + "/api/launch", {
+      log("Starting " + (isLlama ? "llama-server" : "ft serve") + "…");
+      var launchRes = await fetch(API + (isLlama ? "/api/gguf_launch" : "/api/launch"), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model_id: model.id, model_path: cached.path }),
-      });
+        body: JSON.stringify(isLlama
+          ? { model_id: model.id, gguf_path: cached.path }
+          : { model_id: model.id, model_path: cached.path }),
+      }).then(function (r) { return r.json(); });
+      if (launchRes && launchRes.error) throw new Error(launchRes.error);
 
       setStep(els.stepLaunch, "done");
       setStep(els.stepReady, "active");
@@ -946,7 +1113,7 @@
         for (var i = lastLogLen; i < tail.length; i++) log(tail[i]);
         lastLogLen = tail.length;
         if (ls.status === "ready") break;
-        if (ls.status === "error") throw new Error("ft serve failed to start -- see log above");
+        if (ls.status === "error") throw new Error((isLlama ? "llama-server" : "ft serve") + " failed to start -- see log above");
       }
       setStep(els.stepReady, "done");
       log("Ready. Opening chat…");

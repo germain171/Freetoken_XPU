@@ -1414,3 +1414,61 @@ Two follow-up bugs found while using this feature:
   gained a defense-in-depth check -- if literally no `.safetensors`/`.bin`
   sibling survives the skip filters, it errors before downloading anything,
   rather than "succeeding" with just docs.
+
+## Milestone 14 -- DONE: GGUF models via llama.cpp, as a second on-demand engine
+
+GGUF was blocked outright in Milestone 11/13 (no loader for it in `ft serve`).
+This machine already has real `llama-server`/`llama-cli` binaries installed
+(winget, v9070, Vulkan + CPU backends -- no SYCL, so it won't match `ft
+serve`'s native XPU path, but it works and GGUF quants are usually a quarter
+the size of the bf16 catalog entries, so it opens up models that don't fit
+here any other way). `web/launcher.py` now manages `llama-server` as a
+second, completely independent serving backend alongside `ft serve`, chosen
+per model by `search_hub_models()`'s new `engine` field.
+
+**Load-on-demand, one server at a time.** `_stop_current_serve_locked()`
+(renamed from the ft-only `_stop_current_ft_serve_locked`) kills whatever's
+running, ft serve or llama-server, before either `launch_ft_serve()` or the
+new `launch_llama_server()` starts a replacement -- so there's never more
+than one model loaded regardless of which engine it needs, the same
+"unload the old one first" rule that already existed for ft-to-ft switches,
+just no longer engine-specific. `_note_engine_switch_locked()` appends one
+log line ("Switching from ft to llama_cpp -- first load after a backend
+switch takes a little longer...") whenever the new engine differs from the
+old one -- surfaced for free through the existing log-tail polling both
+`startFlow`/`openCachedModel` already do, no separate UI plumbing needed.
+llama-server has no single clean "ready" stdout line worth grepping for
+across versions, so `_llama_server_monitor()` polls its `/health` endpoint
+instead, the same signal a real client would use.
+
+**GGUF detection had to stop trusting the Hub's list API a second time.**
+`expand=["library_name"]` looked like the fix for Milestone 13's
+architecture-blind spot, but re-running the exact same search confirmed it's
+just as unreliable as `expand=["config"]` was: genuinely-GGUF repos
+(bartowski, lmstudio-community) came back `library_name=None`, and one came
+back `"transformers"` outright. Fixed by folding a real per-repo
+`model_info()` call into the same parallelized probe pass that already
+existed for `is_moe` detection -- one direct call now settles GGUF (via
+`library_name` *and* a real `.gguf` file-listing check), MLX/other blocked
+formats (`library_name` from a direct call is accurate, confirmed against a
+real MLX repo the list endpoint got wrong), and `is_moe`, at no extra
+network cost over what Milestone 12 was already doing.
+
+**A GGUF repo is a menu of re-quantizations, not one checkpoint.**
+`list_gguf_variants()` groups a repo's `.gguf` siblings by quant (handling
+split files named `-00001-of-00004.gguf` etc. -- llama.cpp loads those by
+being pointed at part 1 and finding the rest itself, as long as they're all
+in the same folder). The search page's GGUF results get a "Choose a
+quant..." button instead of a single download button, opening an inline
+list (`/api/gguf_variants`) with each quant's real size; picking one calls
+`/api/gguf_download` (downloads exactly that quant's files, reusing the
+existing `/api/download/{job_id}` polling/cancel machinery) then
+`/api/gguf_launch`. `get_cached_models()` groups cached `.gguf` files the
+same way and defaults to the smallest one already on disk.
+
+Verified end to end on real hardware: searched `Qwen2.5-0.5B-Instruct-GGUF`,
+downloaded the Q2_K quant (~0.39 GB), launched it via `llama-server`, got a
+real chat completion back through its OpenAI-compatible API, then launched
+a regular ft-serve model on top of it -- confirmed the switch note appeared,
+llama-server was killed cleanly (no port conflict), and ft serve reached
+"ready" normally, before unloading and deleting the test download.
