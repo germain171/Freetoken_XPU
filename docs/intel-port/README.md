@@ -1362,3 +1362,28 @@ swept anyway for a real number (10.1 tok/s at 12 threads), and persisted
 it -- with the search result immediately showing the measured number, the
 RAM warning, and a disabled download button, all without a single
 line of model-specific code added for this family.
+
+## Milestone 13 -- DONE: choose where models download to, and see what's on disk from any location
+
+Every download previously went to `hf_hub_download()`'s hardcoded default
+(`HF_HOME`, else `~/.cache/huggingface/hub`), with no way to point a large
+checkpoint at a different drive. `web/launcher.py` now has a small
+`web/storage_settings.json` (machine-local, gitignored -- which disk to use
+is a per-machine choice, unlike the `docs/intel-port/*.json` feedback-loop
+files that get committed) recording the active `cache_dir` plus every
+directory ever selected. `set_active_cache_dir()` creates the folder if
+needed and remembers it; `_run_download()` passes the active `cache_dir`
+straight through to `hf_hub_download()` -- no reimplementation of HF's own
+cache layout.
+
+Switching locations doesn't strand older downloads: `get_cached_models()`
+and `delete_cached_model()` now call `scan_cache_dir()` once per every
+directory this app has ever pointed at (`_all_cache_dirs()`), not just the
+current one, so "Open chat"/"Delete model" keep working for a model
+downloaded before the location was changed. New `/api/storage`
+GET/POST endpoints and a "Model storage" card on the Search page (path
+display, "Change..." reveals a text input, Save/Cancel) expose this --
+verified end to end: pointed storage at a fresh folder, confirmed
+`/api/storage` reported it as `effective_dir`, then confirmed `/api/cached`
+still listed every model previously downloaded to the default cache
+location, unaffected.

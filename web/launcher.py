@@ -38,6 +38,10 @@ class DownloadRequest(BaseModel):
     model_id: str
 
 
+class StorageRequest(BaseModel):
+    cache_dir: str | None = None  # None (or "") resets to huggingface_hub's own default
+
+
 class LaunchRequest(BaseModel):
     model_id: str
     model_path: str
@@ -63,6 +67,10 @@ BENCHMARK_RESULTS_PATH = REPO_ROOT / "docs" / "intel-port" / "benchmark_results.
 BENCHMARK_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_generate.py"
 OFFLOAD_SWEEP_SCRIPT = REPO_ROOT / "benchmarks" / "bench_intel_xpu_moe_generate.py"
 OPTIMAL_CONFIGS_PATH = REPO_ROOT / "docs" / "intel-port" / "optimal_configs.json"
+# Machine-local, gitignored: which disk to download models to is a per-machine
+# choice (a laptop's C: is small, a NAS mount is huge), not something to share
+# via the repo like the *_PATH files above.
+STORAGE_SETTINGS_PATH = WEB_DIR / "storage_settings.json"
 
 # Decode throughput thresholds (tok/s, bs=1) used to turn a *measured* benchmark
 # result into the same comfortable/tight/too_large fit label the static
@@ -511,49 +519,118 @@ def generate_benchmark_report(hw: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Storage location -- where downloaded models land on disk
+# ---------------------------------------------------------------------------
+# huggingface_hub always has a real default (HF_HOME env var, else
+# ~/.cache/huggingface/hub) -- "no override" is represented as cache_dir=None
+# everywhere below and passed straight to hf_hub_download/scan_cache_dir, which
+# already know how to fall back to that default themselves.
+
+def load_storage_settings() -> dict:
+    try:
+        return json.loads(STORAGE_SETTINGS_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"cache_dir": None, "known_cache_dirs": []}
+
+
+def save_storage_settings(settings: dict) -> None:
+    STORAGE_SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
+
+
+def get_active_cache_dir() -> str | None:
+    """Where the next download should go. None means huggingface_hub's own default."""
+    return load_storage_settings().get("cache_dir")
+
+
+def set_active_cache_dir(path: str | None) -> dict:
+    """Switch where future downloads land. Doesn't move anything already on disk --
+    get_cached_models()/delete_cached_model() keep scanning every directory this app
+    has ever pointed at (see _all_cache_dirs) so switching locations doesn't make
+    older downloads vanish from the UI."""
+    settings = load_storage_settings()
+    if path:
+        p = Path(path).expanduser()
+        p.mkdir(parents=True, exist_ok=True)
+        path = str(p)
+        known = set(settings.get("known_cache_dirs", []))
+        known.add(path)
+        settings["known_cache_dirs"] = sorted(known)
+    else:
+        path = None
+    settings["cache_dir"] = path
+    save_storage_settings(settings)
+    return settings
+
+
+def _all_cache_dirs() -> list[str | None]:
+    """Every location that might hold models this app downloaded: the default HF
+    cache (None, so scan_cache_dir() resolves it itself) plus every custom directory
+    ever selected via set_active_cache_dir()."""
+    settings = load_storage_settings()
+    dirs: list[str | None] = [None]
+    for d in settings.get("known_cache_dirs", []):
+        if d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def default_cache_dir() -> str:
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    return HF_HUB_CACHE
+
+
+# ---------------------------------------------------------------------------
 # Locally cached models -- already downloaded, no need to fetch again
 # ---------------------------------------------------------------------------
 
 def get_cached_models() -> dict[str, dict]:
-    """model_id -> {path, size_gb} for every model already in the local HF cache,
-    so the UI can offer "Open chat" / "Delete model" instead of re-downloading."""
+    """model_id -> {path, size_gb, cache_dir} for every model already downloaded,
+    across every storage location this app has ever used, so the UI can offer
+    "Open chat" / "Delete model" instead of re-downloading."""
     from huggingface_hub import scan_cache_dir
 
     out: dict[str, dict] = {}
-    try:
-        info = scan_cache_dir()
-    except Exception:
-        return out
-    for repo in info.repos:
-        if repo.repo_type != "model" or not repo.revisions:
+    for cache_dir in _all_cache_dirs():
+        try:
+            info = scan_cache_dir(cache_dir=cache_dir)
+        except Exception:
             continue
-        # last_modified revision is the one actually resolved by "main" in practice
-        revision = max(repo.revisions, key=lambda r: r.last_modified)
-        # Benchmarking only fetches a model's config.json (see fetch_model_shape) to size
-        # the synthetic test, which otherwise makes scan_cache_dir() report it as "cached"
-        # with no weights actually present -- require a real weight file before offering
-        # "Open chat" for it.
-        has_weights = any(f.file_name.endswith((".safetensors", ".bin")) for f in revision.files)
-        if not has_weights:
-            continue
-        out[repo.repo_id] = {
-            "path": str(revision.snapshot_path),
-            "size_gb": round(repo.size_on_disk / (1 << 30), 2),
-        }
+        for repo in info.repos:
+            if repo.repo_type != "model" or not repo.revisions:
+                continue
+            # last_modified revision is the one actually resolved by "main" in practice
+            revision = max(repo.revisions, key=lambda r: r.last_modified)
+            # Benchmarking only fetches a model's config.json (see fetch_model_shape) to size
+            # the synthetic test, which otherwise makes scan_cache_dir() report it as "cached"
+            # with no weights actually present -- require a real weight file before offering
+            # "Open chat" for it.
+            has_weights = any(f.file_name.endswith((".safetensors", ".bin")) for f in revision.files)
+            if not has_weights:
+                continue
+            out[repo.repo_id] = {
+                "path": str(revision.snapshot_path),
+                "size_gb": round(repo.size_on_disk / (1 << 30), 2),
+                "cache_dir": cache_dir or default_cache_dir(),
+            }
     return out
 
 
 def delete_cached_model(model_id: str) -> bool:
     from huggingface_hub import scan_cache_dir
 
-    info = scan_cache_dir()
-    matches = [r for r in info.repos if r.repo_id == model_id and r.repo_type == "model"]
-    if not matches:
-        return False
-    revision_hashes = [rev.commit_hash for repo in matches for rev in repo.revisions]
-    strategy = info.delete_revisions(*revision_hashes)
-    strategy.execute()
-    return True
+    for cache_dir in _all_cache_dirs():
+        try:
+            info = scan_cache_dir(cache_dir=cache_dir)
+        except Exception:
+            continue
+        matches = [r for r in info.repos if r.repo_id == model_id and r.repo_type == "model"]
+        if not matches:
+            continue
+        revision_hashes = [rev.commit_hash for repo in matches for rev in repo.revisions]
+        info.delete_revisions(*revision_hashes).execute()
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -604,6 +681,7 @@ def _tqdm_class_for(job_id: str, bytes_before_this_file: int, cancel_event: thre
 
 def _run_download(job_id: str, model_id: str) -> None:
     cancel_event = _cancel_events[job_id]
+    cache_dir = get_active_cache_dir()
     try:
         from huggingface_hub import HfApi, hf_hub_download
 
@@ -629,7 +707,8 @@ def _run_download(job_id: str, model_id: str) -> None:
             with _jobs_lock:
                 _jobs[job_id]["current_file"] = s.rfilename
             last_local_path = hf_hub_download(
-                model_id, s.rfilename, tqdm_class=_tqdm_class_for(job_id, downloaded, cancel_event)
+                model_id, s.rfilename, cache_dir=cache_dir,
+                tqdm_class=_tqdm_class_for(job_id, downloaded, cancel_event),
             )
             downloaded += s.size or 0
             with _jobs_lock:
@@ -1451,6 +1530,32 @@ def main() -> None:
     @app.get("/api/cached")
     def api_cached():
         return {"models": get_cached_models()}
+
+    @app.get("/api/storage")
+    def api_storage_get():
+        settings = load_storage_settings()
+        return {
+            "cache_dir": settings.get("cache_dir"),
+            "effective_dir": settings.get("cache_dir") or default_cache_dir(),
+            "default_dir": default_cache_dir(),
+            "known_cache_dirs": settings.get("known_cache_dirs", []),
+        }
+
+    @app.post("/api/storage")
+    def api_storage_set(req: StorageRequest):
+        path = (req.cache_dir or "").strip() or None
+        if path:
+            try:
+                Path(path).expanduser().mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return JSONResponse({"error": f"can't use that folder: {exc}"}, status_code=400)
+        settings = set_active_cache_dir(path)
+        return {
+            "cache_dir": settings.get("cache_dir"),
+            "effective_dir": settings.get("cache_dir") or default_cache_dir(),
+            "default_dir": default_cache_dir(),
+            "known_cache_dirs": settings.get("known_cache_dirs", []),
+        }
 
     @app.post("/api/delete_model")
     def api_delete_model(req: DownloadRequest):  # same shape: just {model_id}

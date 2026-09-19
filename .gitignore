@@ -229,3 +229,6 @@ benchmarks/cross_framework
 /results/
 /benchmarks/.bench_dense_llama/
 /benchmarks/.bench_qwen3_moe/
+
+# web/launcher.py's per-machine model storage location, not shared via the repo
+/web/storage_settings.json

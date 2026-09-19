@@ -251,6 +251,22 @@
   }
   .search-row input::placeholder { color: var(--text-2); }
 
+  /* ---- storage location ---- */
+  .storage-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .storage-path { flex: 1; font-size: 12.5px; color: var(--text-1); word-break: break-all; }
+  .storage-edit { display: none; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .storage-edit.visible { display: flex; }
+  .storage-edit-row { display: flex; gap: 8px; }
+  .storage-edit input {
+    flex: 1; background: var(--glass-fill-strong); border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm); color: var(--text-0); font: inherit; font-size: 13px;
+    padding: 9px 12px;
+  }
+  .storage-edit input::placeholder { color: var(--text-2); }
+  .storage-note { font-size: 11.5px; color: var(--text-2); }
+  .storage-note.error { color: var(--bad); }
+  .storage-note.good { color: var(--good); }
+
   @media (max-width: 480px) {
     .model-card { flex-direction: column; align-items: stretch; }
     .btn { width: 100%; }
@@ -291,6 +307,24 @@
         <div class="vram-label"><span>VRAM in use</span><span class="mono" id="vramText">&mdash;</span></div>
         <div class="vram-track"><div class="vram-fill" id="vramFill"></div></div>
       </div>
+    </div>
+  </section>
+
+  <section class="glass" id="storageSection">
+    <h2>Model storage</h2>
+    <p class="section-lede">Where downloaded checkpoints are saved. Switching this only affects new
+      downloads &mdash; models already on disk elsewhere still show up below.</p>
+    <div class="storage-row">
+      <div class="storage-path mono" id="storagePath">Loading&hellip;</div>
+      <button class="btn ghost" id="storageEditBtn">Change&hellip;</button>
+    </div>
+    <div class="storage-edit" id="storageEdit">
+      <div class="storage-edit-row">
+        <input type="text" id="storagePathInput" placeholder="e.g. D:\models or leave blank for the default" spellcheck="false">
+        <button class="btn" id="storageSaveBtn">Save</button>
+        <button class="btn ghost" id="storageCancelBtn">Cancel</button>
+      </div>
+      <div class="storage-note" id="storageNote"></div>
     </div>
   </section>
 
@@ -388,6 +422,13 @@
     searchInput: document.getElementById("searchInput"),
     searchBtn: document.getElementById("searchBtn"),
     searchResults: document.getElementById("searchResults"),
+    storagePath: document.getElementById("storagePath"),
+    storageEditBtn: document.getElementById("storageEditBtn"),
+    storageEdit: document.getElementById("storageEdit"),
+    storagePathInput: document.getElementById("storagePathInput"),
+    storageSaveBtn: document.getElementById("storageSaveBtn"),
+    storageCancelBtn: document.getElementById("storageCancelBtn"),
+    storageNote: document.getElementById("storageNote"),
   };
 
   async function loadVerified() {
@@ -411,6 +452,50 @@
       cachedMap = {};
     }
   }
+
+  async function loadStorage() {
+    try {
+      var res = await fetch(API + "/api/storage");
+      var data = await res.json();
+      els.storagePath.textContent = data.effective_dir;
+      els.storagePathInput.value = data.cache_dir || "";
+    } catch (err) {
+      els.storagePath.textContent = "Couldn't load storage settings.";
+    }
+  }
+
+  els.storageEditBtn.addEventListener("click", function () {
+    els.storageEdit.classList.toggle("visible");
+    els.storageNote.textContent = "";
+    els.storageNote.className = "storage-note";
+  });
+  els.storageCancelBtn.addEventListener("click", function () {
+    els.storageEdit.classList.remove("visible");
+  });
+  els.storageSaveBtn.addEventListener("click", async function () {
+    var path = els.storagePathInput.value.trim();
+    els.storageSaveBtn.disabled = true;
+    els.storageNote.textContent = "Saving…";
+    els.storageNote.className = "storage-note";
+    try {
+      var res = await fetch(API + "/api/storage", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cache_dir: path || null }),
+      });
+      var data = await res.json();
+      if (!res.ok) throw new Error(data.error || "save failed");
+      els.storagePath.textContent = data.effective_dir;
+      els.storageNote.textContent = "Saved. Future downloads go here; models already on disk elsewhere still show up.";
+      els.storageNote.className = "storage-note good";
+      await loadCached();
+      await loadRecommendations();
+      await loadMoeModels();
+    } catch (err) {
+      els.storageNote.textContent = String(err.message || err);
+      els.storageNote.className = "storage-note error";
+    }
+    els.storageSaveBtn.disabled = false;
+  });
 
   function applyFilter(models) {
     if (currentFilter === "all") return models;
@@ -917,6 +1002,7 @@
 
   wireRunningBanner();
   loadHardware();
+  loadStorage();
   Promise.all([loadVerified(), loadCached()]).then(function () {
     loadRecommendations();
     loadMoeModels();
