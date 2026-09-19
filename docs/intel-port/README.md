@@ -1472,3 +1472,32 @@ real chat completion back through its OpenAI-compatible API, then launched
 a regular ft-serve model on top of it -- confirmed the switch note appeared,
 llama-server was killed cleanly (no port conflict), and ft serve reached
 "ready" normally, before unloading and deleting the test download.
+
+## Milestone 15 -- DONE: recommend a quant, don't just list sizes
+
+The obvious follow-up question to "which quant do I want" has a real,
+hard-to-answer tradeoff: quality drops off at both ends -- too few
+parameters, or too aggressive a quantization of the parameters you do
+have -- and this tool has no way to *measure* quality (that needs a real
+perplexity eval, a full dataset pass per quant, per model, which is exactly
+the per-model manual work Milestone 12 was written to stop requiring).
+`_GGUF_QUANT_QUALITY_ORDER` encodes the llama.cpp community's established
+worst-to-best ordering instead (quality rises with bit-depth, plummets
+below ~4 bits, flattens above ~6) as a stand-in, the same role
+`_QUANT_BYTES_PER_PARAM` already plays for size. `_gguf_quant_info()` parses
+a variant's quant token out of its filename via a longest-match-first regex
+(so "Q4_K_M" matches before the "Q4_K" substring inside it) and looks up its
+rank.
+
+`recommend_gguf_variant()` then answers the actual question: the
+highest-quality quant whose size still leaves a 15% margin in this
+machine's combined free VRAM + free RAM (the sum, not VRAM alone --
+llama-server's `-ngl auto`/`--fit on` will split a model across both,
+unlike `ft serve`'s VRAM-only KV allocation). Falls back to the smallest
+variant if literally nothing fits, rather than recommending the biggest
+(worst-fitting) file just because the pool is nonempty. Both
+`/api/gguf_variants` (the search-page picker, which now highlights the
+recommended row and pre-labels it) and `get_cached_models()` (so "Open
+chat" on a multi-quant-cached repo opens the best-fitting one, not the
+smallest-by-convention default from Milestone 14) call it -- one function,
+same answer everywhere it matters.

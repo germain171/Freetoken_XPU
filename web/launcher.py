@@ -323,6 +323,67 @@ def llama_cpp_available() -> str | None:
 # as every part landed in the same folder, so a user should pick one quant, not one file.
 _GGUF_PART_RE = re.compile(r"^(?P<base>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 
+# Established llama.cpp community ordering, worst to best: quality rises with the
+# number here (and with K/I-quant sophistication at a given number), plummets below
+# ~4 bits, and flattens out above ~6 -- there's no live perplexity eval in this tool
+# (that needs a full dataset pass per quant, per model, which is exactly the kind of
+# hand-testing this project is trying to avoid doing per model), so this ranking
+# stands in for "quality" the same way _QUANT_BYTES_PER_PARAM stands in for "size".
+_GGUF_QUANT_QUALITY_ORDER = [
+    "IQ1_S", "IQ1_M",
+    "IQ2_XXS", "IQ2_XS", "Q2_K_S", "IQ2_S", "IQ2_M", "Q2_K",
+    "IQ3_XXS", "IQ3_XS", "Q3_K_S", "IQ3_S", "IQ3_M", "Q3_K_M", "Q3_K_L", "Q3_K",
+    "IQ4_XS", "IQ4_NL", "Q4_0", "Q4_1", "Q4_K_S", "Q4_K_M", "Q4_K",
+    "Q5_0", "Q5_1", "Q5_K_S", "Q5_K_M", "Q5_K",
+    "Q6_K",
+    "Q8_0",
+    "F16", "FP16", "BF16", "F32", "FP32",
+]
+# Longest token first, so "Q4_K_M" matches before the "Q4_K" substring inside it.
+_GGUF_QUANT_TOKEN_RE = re.compile(
+    "|".join(sorted((re.escape(t) for t in _GGUF_QUANT_QUALITY_ORDER), key=len, reverse=True)),
+    re.IGNORECASE,
+)
+
+
+def _gguf_quant_info(label: str) -> tuple[str | None, int]:
+    """(quant token, quality_rank) parsed from a variant's filename -- rank is the
+    token's index in _GGUF_QUANT_QUALITY_ORDER (higher = better), or -1 for a quant
+    naming scheme not in that list (still shown, just never auto-recommended over a
+    known one)."""
+    m = _GGUF_QUANT_TOKEN_RE.search(label)
+    if not m:
+        return None, -1
+    token = m.group(0).upper()
+    try:
+        return token, _GGUF_QUANT_QUALITY_ORDER.index(token)
+    except ValueError:
+        return token, -1
+
+
+def recommend_gguf_variant(variants: list[dict], hw: dict) -> str | None:
+    """The label of the variant to pre-select in the "choose a quant" picker: the
+    highest-quality quant (see _GGUF_QUANT_QUALITY_ORDER) whose size still leaves
+    headroom in this machine's combined free VRAM + free RAM -- llama-server's
+    -ngl auto/--fit on will split a model across both, unlike ft serve's VRAM-only
+    KV allocation, so the budget to check against is the sum, not VRAM alone. A 15%
+    margin covers the KV cache and llama-server's own overhead. Falls back to the
+    smallest variant (best-effort) if nothing fits, since refusing to recommend
+    anything isn't more useful than a guess that might still run via CPU spillover."""
+    if not variants:
+        return None
+    free_vram_gb = hw.get("free_vram_gb", 0) if hw.get("available") else 0
+    free_ram_gb = hw.get("host_ram_free_gb") or 0
+    budget_gb = (free_vram_gb + free_ram_gb) * 0.85
+    fitting = [v for v in variants if v["size_gb"] <= budget_gb]
+    if not fitting:
+        # Nothing fits the budget at all -- smallest is the least-bad guess, not
+        # "highest quality regardless of size" (that would recommend the biggest,
+        # worst-fitting file of the bunch, the opposite of a fallback).
+        return min(variants, key=lambda v: v["size_gb"])["label"]
+    best = max(fitting, key=lambda v: (v["quality_rank"], v["size_gb"]))
+    return best["label"]
+
 
 def list_gguf_variants(model_id: str) -> list[dict]:
     """Every downloadable quantization in a GGUF repo, one entry per quant (grouping
@@ -346,10 +407,13 @@ def list_gguf_variants(model_id: str) -> list[dict]:
     for key, files in groups.items():
         files.sort(key=lambda s: s.rfilename)
         total_bytes = sum((s.size or 0) for s in files)
+        quant, quality_rank = _gguf_quant_info(key)
         variants.append({
             "label": key,
             "files": [s.rfilename for s in files],
             "size_gb": round(total_bytes / (1 << 30), 2),
+            "quant": quant,
+            "quality_rank": quality_rank,
         })
     variants.sort(key=lambda v: v["size_gb"])
     return variants
@@ -703,16 +767,19 @@ def _group_gguf_files(paths: list[Path]) -> list[dict]:
     variants = []
     for key, files in groups.items():
         files.sort(key=lambda p: p.name)
+        quant, quality_rank = _gguf_quant_info(key)
         variants.append({
             "label": key,
             "path": str(files[0]),
             "size_gb": round(sum(f.stat().st_size for f in files) / (1 << 30), 2),
+            "quant": quant,
+            "quality_rank": quality_rank,
         })
     variants.sort(key=lambda v: v["size_gb"])
     return variants
 
 
-def get_cached_models() -> dict[str, dict]:
+def get_cached_models(hw: dict | None = None) -> dict[str, dict]:
     """model_id -> {path, size_gb, cache_dir, engine, [gguf_variants]} for every model
     already downloaded, across every storage location this app has ever used, so the
     UI can offer "Open chat" / "Delete model" instead of re-downloading."""
@@ -739,12 +806,14 @@ def get_cached_models() -> dict[str, dict]:
                 continue
             if gguf_files:
                 variants = _group_gguf_files([f.file_path for f in gguf_files])
+                default = recommend_gguf_variant(variants, hw or detect_hardware())
+                default_variant = next((v for v in variants if v["label"] == default), variants[0])
                 out[repo.repo_id] = {
-                    # Default to the smallest cached quant -- fastest, and always a safe
-                    # bet to fit whatever VRAM/RAM this box has; gguf_variants lists every
-                    # other one downloaded for this repo so the UI can offer a choice.
-                    "path": variants[0]["path"],
-                    "size_gb": variants[0]["size_gb"],
+                    # The best-fitting already-downloaded quant (see recommend_gguf_variant)
+                    # -- gguf_variants lists every other one downloaded for this repo so the
+                    # UI can offer a choice instead.
+                    "path": default_variant["path"],
+                    "size_gb": default_variant["size_gb"],
                     "cache_dir": cache_dir or default_cache_dir(),
                     "engine": "llama_cpp",
                     "gguf_variants": variants,
@@ -1836,7 +1905,7 @@ def main() -> None:
 
     @app.get("/api/cached")
     def api_cached():
-        return {"models": get_cached_models()}
+        return {"models": get_cached_models(detect_hardware())}
 
     @app.get("/api/storage")
     def api_storage_get():
@@ -1903,7 +1972,8 @@ def main() -> None:
     @app.get("/api/gguf_variants")
     def api_gguf_variants(model_id: str):
         try:
-            return {"variants": list_gguf_variants(model_id)}
+            variants = list_gguf_variants(model_id)
+            return {"variants": variants, "recommended": recommend_gguf_variant(variants, detect_hardware())}
         except Exception as exc:  # noqa: BLE001 -- surfaced to the UI
             return JSONResponse({"error": str(exc)}, status_code=502)
 

@@ -276,6 +276,11 @@
     background: var(--glass-fill-strong); border: 1px solid var(--glass-border);
     font-size: 12px;
   }
+  .gguf-variant-row.recommended {
+    border-color: rgba(53,211,153,0.4);
+    background: linear-gradient(150deg, rgba(53,211,153,0.14), rgba(111,146,255,0.08));
+  }
+  .gguf-variant-row.recommended .mono { color: var(--good); font-weight: 600; }
 
   @media (max-width: 480px) {
     .model-card { flex-direction: column; align-items: stretch; }
@@ -410,7 +415,7 @@
   var recommendationsCache = []; // last /api/recommendations response
   var currentFilter = "all";
   var currentDownloadJobId = null;
-  var ggufVariantsCache = {}; // model id -> variants list from /api/gguf_variants, fetched once per page load
+  var ggufVariantsCache = {}; // model id -> {variants, recommended} from /api/gguf_variants, fetched once per page load
 
   var els = {
     modelList: document.getElementById("modelList"),
@@ -674,10 +679,11 @@
         actions.appendChild(delBtn);
 
         if (cached.engine === "llama_cpp" && cached.gguf_variants && cached.gguf_variants.length > 1) {
+          var defaultVariant = cached.gguf_variants.filter(function (v) { return v.path === cached.path; })[0];
           var variantNote = document.createElement("div");
           variantNote.className = "model-note";
           variantNote.textContent = cached.gguf_variants.length + " quants downloaded for this model -- " +
-            "opening the smallest (" + cached.gguf_variants[0].label + ").";
+            "opening the recommended one (" + (defaultVariant ? defaultVariant.label : cached.path) + ").";
           info.appendChild(variantNote);
         }
       } else if (m.engine === "llama_cpp" && m.supported !== false) {
@@ -727,27 +733,36 @@
     container.classList.add("open");
     container.innerHTML = '<div class="empty-note">Loading quants…</div>';
     try {
-      var variants = ggufVariantsCache[model.id];
-      if (!variants) {
+      var cached = ggufVariantsCache[model.id];
+      if (!cached) {
         var res = await fetch(API + "/api/gguf_variants?model_id=" + encodeURIComponent(model.id));
         var data = await res.json();
         if (data.error) throw new Error(data.error);
-        variants = data.variants || [];
-        ggufVariantsCache[model.id] = variants;
+        cached = { variants: data.variants || [], recommended: data.recommended || null };
+        ggufVariantsCache[model.id] = cached;
       }
+      var variants = cached.variants;
       container.innerHTML = "";
       if (!variants.length) {
         container.innerHTML = '<div class="empty-note">No .gguf files found in this repo.</div>';
         return;
       }
+      var note = document.createElement("div");
+      note.className = "empty-note";
+      note.style.textAlign = "left";
+      note.textContent = "Recommended: the highest-quality quant that still fits this machine's " +
+        "free VRAM + RAM. Quality is a known ordering (llama.cpp community consensus), not " +
+        "measured here -- there's no way to benchmark quality without a full eval per quant.";
+      container.appendChild(note);
       variants.forEach(function (v) {
+        var isRecommended = v.label === cached.recommended;
         var row = document.createElement("div");
-        row.className = "gguf-variant-row";
+        row.className = "gguf-variant-row" + (isRecommended ? " recommended" : "");
         var label = document.createElement("span");
         label.className = "mono";
-        label.textContent = v.label + " · ~" + v.size_gb + " GB";
+        label.textContent = v.label + " · ~" + v.size_gb + " GB" + (isRecommended ? "  (recommended)" : "");
         var dlBtn = document.createElement("button");
-        dlBtn.className = "btn ghost";
+        dlBtn.className = isRecommended ? "btn" : "btn ghost";
         dlBtn.textContent = "Download & Chat";
         dlBtn.addEventListener("click", function () { startGgufFlow(model, v); });
         row.appendChild(label);
