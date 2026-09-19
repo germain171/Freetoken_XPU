@@ -473,7 +473,7 @@
     els.storageEdit.classList.remove("visible");
   });
   els.storageSaveBtn.addEventListener("click", async function () {
-    var path = els.storagePathInput.value.trim();
+    var path = els.storagePathInput.value.trim().replace(/^["']|["']$/g, "");
     els.storageSaveBtn.disabled = true;
     els.storageNote.textContent = "Saving…";
     els.storageNote.className = "storage-note";
@@ -617,9 +617,8 @@
         var archWarn = document.createElement("div");
         archWarn.className = "model-note";
         archWarn.style.color = "var(--bad)";
-        archWarn.textContent = (m.architecture || "This model's architecture") +
-          " isn't supported by this fork's engine -- ft serve would refuse to load it. " +
-          "Downloading it would just be wasted bandwidth.";
+        archWarn.textContent = "Not usable here: " + (m.unsupported_reason || "unsupported") +
+          " Downloading it would just be wasted bandwidth.";
         info.appendChild(archWarn);
       } else if (m.optimal && m.optimal.fits_host_ram === false) {
         var ramWarn = document.createElement("div");
@@ -652,7 +651,7 @@
       if (cached) {
         var openBtn = document.createElement("button");
         openBtn.className = "btn";
-        openBtn.textContent = m.supported === false ? "Unsupported architecture" : "Open chat";
+        openBtn.textContent = m.supported === false ? "Unsupported" : "Open chat";
         openBtn.disabled = m.supported === false;
         openBtn.addEventListener("click", function () { openCachedModel(m, cached); });
         actions.appendChild(openBtn);
@@ -665,7 +664,7 @@
       } else {
         var btn = document.createElement("button");
         btn.className = "btn";
-        btn.textContent = m.supported === false ? "Unsupported architecture" : "Download & Chat";
+        btn.textContent = m.supported === false ? "Unsupported" : "Download & Chat";
         btn.disabled = (!verified && m.fit === "too_large") || m.supported === false ||
           (m.optimal && m.optimal.fits_host_ram === false);
         btn.addEventListener("click", function () { startFlow(m); });

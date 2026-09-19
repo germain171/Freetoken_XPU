@@ -276,16 +276,44 @@ def supported_architectures() -> set[str]:
     return set(_MODEL_REGISTRY.keys())
 
 
+# Hub repos whose weights aren't in a format this transformers-based engine can load
+# at all -- caught a real crash where a GGUF-only repo (all *.gguf, no config.json)
+# slipped past the architecture check (no "architectures" field to check -> reported
+# as "unknown", not "unsupported"), "downloaded" nothing but its README (the
+# .gguf-suffix skip in _run_download already excludes the actual weight files), and
+# then `ft serve` crashed with "Should have a `model_type` key" because there was no
+# usable config.json. `library_name` is a reliable signal for this Hub-wide (confirmed
+# against real GGUF and MLX repos), unlike per-architecture heuristics.
+_UNSUPPORTED_LIBRARIES = {"gguf", "mlx", "mlx-lm", "ggml", "llama.cpp"}
+
+
+def _unsupported_reason(architecture: str | None, library_name: str | None, known: set[str]) -> str | None:
+    """None means "go ahead" or "unknown, can't rule it out" -- see the `supported`
+    field's own docstring in search_hub_models for why those two share a value."""
+    if library_name and library_name.lower() in _UNSUPPORTED_LIBRARIES:
+        return (f"this is a {library_name.upper()} checkpoint (not a transformers/safetensors "
+                f"one) -- this engine has no loader for that format at all.")
+    if architecture and architecture not in known:
+        return f"{architecture} isn't a supported architecture -- ft serve would refuse to load it."
+    return None
+
+
 def search_hub_models(query: str, hw: dict) -> list[dict]:
     """Text-generation models on the Hub matching ``query``. No known weight size (the
     Hub's list API doesn't report it), so these carry no fit badge -- only the curated
     catalog above gets a hardware-fit estimate.
 
-    ``expand=["config"]`` gets each result's declared architecture in the same list
-    call (no per-model config.json fetch needed for that part) -- checked against this
-    fork's real supported-architecture registry so an incompatible model (e.g.
-    PhiMoEForCausalLM, which this engine doesn't register at all) is flagged *before*
-    a multi-GB download, not after `ft serve` fails on it. The Hub's list API's
+    ``expand=["config", "library_name"]`` gets each result's declared architecture and
+    checkpoint format in the same list call (no per-model config.json fetch needed for
+    that part) -- checked against this fork's real supported-architecture registry so
+    an incompatible model (e.g. PhiMoEForCausalLM, which this engine doesn't register
+    at all) is flagged *before* a multi-GB download, not after `ft serve` fails on it.
+    ``library_name`` catches a different, real failure the architecture check alone
+    missed: a GGUF-only repo (all ``*.gguf``, no config.json at all) has no
+    ``architectures`` field to check, so it came back "unknown" rather than
+    "unsupported" and `ft serve` crashed with "Should have a `model_type` key" after
+    the (silently weight-less, since the .gguf-suffix skip already excludes those
+    files) "download" finished -- see `_unsupported_reason`. The Hub's list API's
     ``expand=config`` payload is only a partial projection though (confirmed: it drops
     fields like ``n_routed_experts`` that a direct config.json fetch has) -- not
     reliable enough to detect MoE-ness from, so supported results (small, bounded set
@@ -299,7 +327,10 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
     from huggingface_hub import HfApi
 
     api = HfApi()
-    hits = list(api.list_models(search=query, pipeline_tag="text-generation", sort="downloads", limit=15, expand=["config"]))
+    hits = list(api.list_models(
+        search=query, pipeline_tag="text-generation", sort="downloads", limit=15,
+        expand=["config", "library_name"],
+    ))
     known = supported_architectures()
 
     entries = []
@@ -307,15 +338,19 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
         config = getattr(m, "config", None) or {}
         architectures = config.get("architectures") or []
         arch = architectures[0] if architectures else None
+        library_name = getattr(m, "library_name", None)
+        reason = _unsupported_reason(arch, library_name, known)
         entries.append({
             "id": m.id,
             "label": m.id.split("/")[-1],
             "downloads": getattr(m, "downloads", None),
             "architecture": arch,
-            # None (not False) when the Hub didn't report an architecture at all --
+            "format": library_name,
+            "unsupported_reason": reason,
+            # None (not False) when nothing above found a concrete reason to block it --
             # that's "unknown", not "known unsupported", and shouldn't block a launch
             # the same heuristic-not-guaranteed way a real incompatibility should.
-            "supported": (arch in known) if arch else None,
+            "supported": False if reason else (True if arch else None),
         })
 
     def probe_is_moe(entry: dict) -> bool:
@@ -692,6 +727,18 @@ def _run_download(job_id: str, model_id: str) -> None:
             if s.rfilename and not s.rfilename.lower().endswith(_SKIP_SUFFIXES) and "onnx" not in s.rfilename.lower()
             and not s.rfilename.lower().startswith(_SKIP_PATH_PREFIXES)
         ]
+        # Defense in depth against the same failure the search-page warning is meant to
+        # head off (see _unsupported_reason): a repo whose only weight files are in a
+        # format this engine can't load (GGUF, MLX, ...) still passes the suffix filter
+        # above -- those files just all get skipped, leaving only docs/tokenizer files
+        # to "successfully" download, which then crashes `ft serve` far more confusingly
+        # than a clear error here.
+        if not any(s.rfilename.lower().endswith((".safetensors", ".bin")) for s in siblings):
+            raise ValueError(
+                f"{model_id} has no .safetensors/.bin weight files this engine can load "
+                f"(likely GGUF, MLX, or another quantized export this fork's engine doesn't "
+                f"support) -- nothing worth downloading."
+            )
         total_bytes = sum((s.size or 0) for s in siblings)
         with _jobs_lock:
             _jobs[job_id].update(
@@ -1543,7 +1590,10 @@ def main() -> None:
 
     @app.post("/api/storage")
     def api_storage_set(req: StorageRequest):
-        path = (req.cache_dir or "").strip() or None
+        # Strip accidental wrapping quotes -- a path copied from a terminal (where
+        # quoting a path with spaces is normal) is a real WinError 123 otherwise,
+        # since quote characters aren't legal in a Windows path at all.
+        path = (req.cache_dir or "").strip().strip("'\"") or None
         if path:
             try:
                 Path(path).expanduser().mkdir(parents=True, exist_ok=True)

@@ -1387,3 +1387,30 @@ verified end to end: pointed storage at a fresh folder, confirmed
 `/api/storage` reported it as `effective_dir`, then confirmed `/api/cached`
 still listed every model previously downloaded to the default cache
 location, unaffected.
+
+Two follow-up bugs found while using this feature:
+
+- A path pasted with quotes around it (`"F:\models"`, a habit from quoting
+  paths on a command line) hit `[WinError 123]` -- quote characters aren't
+  legal in a Windows path at all, `mkdir()` just fails outright. Fixed by
+  stripping wrapping `'`/`"` in both the frontend (before the request goes
+  out) and the backend (`api_storage_set`, since the endpoint isn't only
+  reachable from that one input field).
+- A real crash: downloading `logic65/Qwen3.8-Whittle-MoE-27B-A17.8B-GGUF`
+  "succeeded" (the .gguf-suffix skip in `_run_download` already excluded
+  the actual weight files, so it only fetched the README) and `ft serve`
+  then crashed with "Should have a `model_type` key in its config.json" --
+  a GGUF-only repo has no `architectures` field to check, so the existing
+  unsupported-architecture warning reported it as "unknown" instead of
+  "unsupported" and let the download proceed. Fixed with a second,
+  independent signal: `list_models(expand=["library_name"])` reliably
+  reports `"gguf"`/`"mlx-lm"`/etc. for repos in those formats (confirmed
+  against a real GGUF repo and a real MLX repo), Hub-wide, regardless of
+  what config.json does or doesn't contain. `_unsupported_reason()` now
+  checks format before falling back to the architecture check, and the
+  search page's warning message/reason moved server-side (`unsupported_reason`
+  field) instead of being built client-side from just the architecture name,
+  so it reads correctly for either kind of block. `_run_download()` also
+  gained a defense-in-depth check -- if literally no `.safetensors`/`.bin`
+  sibling survives the skip filters, it errors before downloading anything,
+  rather than "succeeding" with just docs.
