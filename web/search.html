@@ -686,6 +686,22 @@
             "opening the recommended one (" + (defaultVariant ? defaultVariant.label : cached.path) + ").";
           info.appendChild(variantNote);
         }
+
+        if (cached.engine === "llama_cpp") {
+          var otherGguf = Object.keys(cachedMap).filter(function (id) {
+            return id !== m.id && cachedMap[id].engine === "llama_cpp";
+          });
+          if (otherGguf.length) {
+            var specPanel = document.createElement("div");
+            specPanel.className = "gguf-picker";
+            var specBtn = document.createElement("button");
+            specBtn.className = "btn ghost";
+            specBtn.textContent = "Speculative decoding…";
+            specBtn.addEventListener("click", function () { toggleSpecDecodePanel(m, cached, otherGguf, specPanel); });
+            actions.appendChild(specBtn);
+            info.appendChild(specPanel);
+          }
+        }
       } else if (m.engine === "llama_cpp" && m.supported !== false) {
         // GGUF repos are a menu of independent re-quantizations, not one checkpoint --
         // pick one before downloading anything, unlike the single-file ft serve flow.
@@ -864,6 +880,102 @@
         : (els.stepLaunch.classList.contains("active") ? els.stepLaunch : els.stepDownload);
       setStep(failing, "error");
     }
+  }
+
+  async function toggleSpecDecodePanel(model, cached, candidateIds, container) {
+    if (container.classList.contains("open")) {
+      container.classList.remove("open");
+      container.innerHTML = "";
+      return;
+    }
+    container.classList.add("open");
+    container.innerHTML = "";
+
+    var note = document.createElement("div");
+    note.className = "empty-note";
+    note.style.textAlign = "left";
+    note.textContent = "Tests each checked model as a speculative-decoding draft for " + model.label +
+      " -- measures real tok/s rather than guessing. Works best with a model from the same " +
+      "family (same tokenizer); a mismatched pair will fail to start or show a low acceptance rate.";
+    container.appendChild(note);
+
+    var checks = [];
+    candidateIds.forEach(function (id) {
+      var row = document.createElement("label");
+      row.className = "gguf-variant-row";
+      row.style.cursor = "pointer";
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = id;
+      var span = document.createElement("span");
+      span.className = "mono";
+      span.textContent = id + " · ~" + cachedMap[id].size_gb + " GB";
+      row.appendChild(cb);
+      row.appendChild(span);
+      container.appendChild(row);
+      checks.push(cb);
+    });
+
+    var runBtn = document.createElement("button");
+    runBtn.className = "btn";
+    runBtn.textContent = "Run sweep";
+    runBtn.style.alignSelf = "flex-start";
+    var resultsBox = document.createElement("div");
+    resultsBox.className = "log-box mono";
+    resultsBox.style.display = "none";
+
+    runBtn.addEventListener("click", async function () {
+      var selected = checks.filter(function (cb) { return cb.checked; }).map(function (cb) { return cb.value; });
+      if (!selected.length) return;
+      runBtn.disabled = true;
+      runBtn.textContent = "Running…";
+      resultsBox.style.display = "block";
+      resultsBox.textContent = "Starting…";
+      try {
+        var candidates = selected.map(function (id) {
+          return { model_id: id, gguf_path: cachedMap[id].path, label: id.split("/").pop() };
+        });
+        var startRes = await fetch(API + "/api/spec_decode/start", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_model_id: model.id, target_gguf_path: cached.path, draft_candidates: candidates,
+          }),
+        }).then(function (r) { return r.json(); });
+        if (startRes.error) throw new Error(startRes.error);
+        var jobId = startRes.job_id;
+        var lastLen = 0;
+        while (true) {
+          await sleep(2000);
+          var job = await fetch(API + "/api/spec_decode/" + jobId).then(function (r) { return r.json(); });
+          var jobLog = job.log || [];
+          if (jobLog.length !== lastLen) {
+            resultsBox.textContent = jobLog.join("\n");
+            lastLen = jobLog.length;
+          }
+          if (job.status === "done" || job.status === "error") {
+            if (job.status === "error") throw new Error(job.error || "sweep failed");
+            if (job.results) {
+              resultsBox.textContent = job.results.map(function (r) {
+                var line = r.label + ": " + (r.tok_s != null ? r.tok_s.toFixed(1) : "?") + " tok/s";
+                if (r.speedup_pct != null) line += " (" + (r.speedup_pct >= 0 ? "+" : "") + r.speedup_pct.toFixed(1) + "%)";
+                if (r.acceptance_rate != null) line += ", " + (r.acceptance_rate * 100).toFixed(0) + "% accepted";
+                return line;
+              }).join("\n") + "\n\n" + (job.best
+                ? "Best: " + job.best.label + " (" + job.best.speedup_pct.toFixed(1) + "%)"
+                : "No draft beat the baseline -- not worth it for this model on this hardware.");
+            }
+            break;
+          }
+        }
+      } catch (err) {
+        resultsBox.textContent = "Error: " + err.message;
+      }
+      runBtn.disabled = false;
+      runBtn.textContent = "Run sweep";
+    });
+
+    container.appendChild(runBtn);
+    container.appendChild(resultsBox);
   }
 
   async function runFindOptimalSearchResult(model, btnEl) {

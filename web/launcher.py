@@ -58,6 +58,19 @@ class GgufDownloadRequest(BaseModel):
 class GgufLaunchRequest(BaseModel):
     model_id: str
     gguf_path: str  # local path to the quant's first (or only) part
+    draft_gguf_path: str | None = None
+
+
+class SpecDecodeCandidate(BaseModel):
+    model_id: str
+    gguf_path: str
+    label: str
+
+
+class SpecDecodeSweepRequest(BaseModel):
+    target_model_id: str
+    target_gguf_path: str
+    draft_candidates: list[SpecDecodeCandidate]
 
 
 class BenchmarkRequest(BaseModel):
@@ -1743,7 +1756,12 @@ def launch_ft_serve(model_id: str, model_path: str) -> None:
         _note_engine_switch_locked("ft")
         _serve_state["engine"] = "ft"
         if extra_args:
-            _append_log(f"Using settings found by a previous benchmark: {' '.join(extra_args)}")
+            # Direct append, not _append_log() -- see launch_llama_server's identical
+            # note; that non-reentrant-lock deadlock existed here first (any model with
+            # persisted optimal settings, e.g. gpt-oss-20b, hit it on every launch), just
+            # never triggered until a real speculative-decoding test exercised the
+            # equivalent draft-model logging path and made the hang obvious.
+            _serve_state["log_tail"].append(f"Using settings found by a previous benchmark: {' '.join(extra_args)}")
 
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT / "python")
@@ -1798,7 +1816,7 @@ def _llama_server_monitor(proc: subprocess.Popen, model_id: str, gguf_path: str,
             _serve_state["status"] = "error"
 
 
-def launch_llama_server(model_id: str, gguf_path: str) -> None:
+def launch_llama_server(model_id: str, gguf_path: str, draft_gguf_path: str | None = None) -> None:
     llama_server_exe = llama_cpp_available()
     if not llama_server_exe:
         raise RuntimeError("llama-server isn't installed/on PATH on this machine.")
@@ -1811,8 +1829,20 @@ def launch_llama_server(model_id: str, gguf_path: str) -> None:
         _note_engine_switch_locked("llama_cpp")
         _serve_state["engine"] = "llama_cpp"
 
+        args = [llama_server_exe, "--model", gguf_path, "--host", "127.0.0.1", "--port", str(FT_SERVE_PORT)]
+        if draft_gguf_path:
+            # -md/--model-draft: llama-server proposes tokens with this smaller model
+            # and verifies them with the main one, accepting runs of correct guesses in
+            # one forward pass -- a real throughput win when the draft is fast and
+            # right often enough, worthless or a net loss otherwise (see
+            # run_spec_decode_sweep, which measures rather than assumes either way).
+            args += ["--model-draft", draft_gguf_path]
+            # Appended directly, not via _append_log() -- that takes _serve_lock itself,
+            # and this block already holds it (non-reentrant: calling _append_log() here
+            # deadlocked every draft-model launch on the first real test of this path).
+            _serve_state["log_tail"].append(f"Using {draft_gguf_path} as a speculative-decoding draft model.")
         proc = subprocess.Popen(
-            [llama_server_exe, "--model", gguf_path, "--host", "127.0.0.1", "--port", str(FT_SERVE_PORT)],
+            args,
             cwd=str(REPO_ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1821,6 +1851,132 @@ def launch_llama_server(model_id: str, gguf_path: str) -> None:
     threading.Thread(
         target=_llama_server_monitor, args=(proc, model_id, gguf_path, hw_before_load), daemon=True,
     ).start()
+
+
+# ---------------------------------------------------------------------------
+# Speculative decoding -- find the best draft model for a GGUF target, the same
+# "measure, don't guess" answer draftbench (github.com/alexziskind1/draftbench) gives
+# for llama.cpp generally, wired into this app's own launch/unload machinery instead
+# of a separate CLI: draft candidates are whatever the user already has cached, no
+# config file, and results show up right where the quant picker already lives.
+# ---------------------------------------------------------------------------
+_spec_decode_jobs: dict[str, dict] = {}
+_spec_decode_jobs_lock = threading.Lock()
+
+_SPEC_DECODE_PROMPT = (
+    "Write a short paragraph about the history of computing, covering at least "
+    "three major milestones."
+)
+_SPEC_DECODE_MAX_TOKENS = 128
+
+
+def _bench_llama_completion(prompt: str, max_tokens: int) -> dict:
+    """One real generation request against whatever llama-server is currently
+    running, reading its own /completion timings -- llama-server already reports
+    tok/s and, when a draft model is attached, the raw accepted/proposed draft-token
+    counts, so there's no separate benchmark tool to write here."""
+    body = json.dumps({"prompt": prompt, "n_predict": max_tokens, "temperature": 0.0}).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{FT_SERVE_PORT}/completion", data=body,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        data = json.loads(resp.read().decode())
+    timings = data.get("timings", {}) or {}
+    return {
+        "tok_s": timings.get("predicted_per_second"),
+        "draft_n": timings.get("draft_n"),
+        "draft_n_accepted": timings.get("draft_n_accepted"),
+    }
+
+
+def _wait_llama_ready(timeout: float = 120) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _serve_lock:
+            status = _serve_state["status"]
+        if status == "ready":
+            return True
+        if status == "error":
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def _run_spec_decode_sweep(job_id: str, target_model_id: str, target_gguf_path: str, candidates: list[dict]) -> None:
+    def log(text: str) -> None:
+        with _spec_decode_jobs_lock:
+            _spec_decode_jobs[job_id]["log"].append(text)
+
+    try:
+        results = []
+        log(f"Baseline: {target_model_id}, no draft...")
+        launch_llama_server(target_model_id, target_gguf_path)
+        if not _wait_llama_ready():
+            raise RuntimeError("target model failed to start on its own -- can't benchmark a draft against it")
+        baseline = _bench_llama_completion(_SPEC_DECODE_PROMPT, _SPEC_DECODE_MAX_TOKENS)
+        baseline_tok_s = baseline["tok_s"]
+        results.append({"draft": None, "label": "Baseline (no draft)", "tok_s": baseline_tok_s,
+                         "speedup_pct": 0.0, "acceptance_rate": None})
+        log(f"Baseline: {baseline_tok_s} tok/s")
+        unload_ft_serve()
+
+        for cand in candidates:
+            log(f"Testing draft: {cand['label']}...")
+            try:
+                launch_llama_server(target_model_id, target_gguf_path, draft_gguf_path=cand["gguf_path"])
+                if not _wait_llama_ready():
+                    log(f"  {cand['label']}: failed to start with this draft (likely a tokenizer/family mismatch) -- skipping")
+                    continue
+                bench = _bench_llama_completion(_SPEC_DECODE_PROMPT, _SPEC_DECODE_MAX_TOKENS)
+                tok_s = bench["tok_s"]
+                speedup = round((tok_s / baseline_tok_s - 1) * 100, 1) if baseline_tok_s and tok_s else None
+                accept_rate = (
+                    round(bench["draft_n_accepted"] / bench["draft_n"], 3)
+                    if bench.get("draft_n") else None
+                )
+                results.append({
+                    "draft": cand["model_id"], "label": cand["label"], "tok_s": tok_s,
+                    "speedup_pct": speedup, "acceptance_rate": accept_rate,
+                })
+                suffix = f" ({speedup:+.1f}% vs baseline, {accept_rate:.0%} accepted)" if speedup is not None and accept_rate is not None else ""
+                log(f"  {cand['label']}: {tok_s} tok/s{suffix}")
+            finally:
+                unload_ft_serve()
+
+        with_draft = [r for r in results if r["draft"]]
+        fastest = max(with_draft, key=lambda r: r["tok_s"] or 0) if with_draft else None
+        # "best" means "worth using" -- the fastest candidate tried, but only if it
+        # actually beat doing nothing. Returning the fastest-of-the-losers here would
+        # read as a recommendation when the real answer is "don't use a draft model
+        # for this target" (draftbench's own finding: fast targets gain little to
+        # nothing, exactly what a fast local test target like a 1.5B model shows).
+        best = fastest if fastest and (fastest["speedup_pct"] or 0) > 0 else None
+        with _spec_decode_jobs_lock:
+            _spec_decode_jobs[job_id]["status"] = "done"
+            _spec_decode_jobs[job_id]["results"] = results
+            _spec_decode_jobs[job_id]["best"] = best
+        if best:
+            log(f"Best: {best['label']} ({best['speedup_pct']:+.1f}%)")
+        else:
+            log("No draft model beat the baseline on this hardware -- speculative decoding isn't worth it here.")
+    except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed
+        log(f"ERROR: {exc}")
+        with _spec_decode_jobs_lock:
+            _spec_decode_jobs[job_id]["status"] = "error"
+            _spec_decode_jobs[job_id]["error"] = str(exc)
+    finally:
+        unload_ft_serve()
+
+
+def start_spec_decode_sweep(target_model_id: str, target_gguf_path: str, candidates: list[dict]) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    with _spec_decode_jobs_lock:
+        _spec_decode_jobs[job_id] = {"status": "running", "log": [], "results": None, "best": None}
+    threading.Thread(
+        target=_run_spec_decode_sweep, args=(job_id, target_model_id, target_gguf_path, candidates), daemon=True,
+    ).start()
+    return job_id
 
 
 # ---------------------------------------------------------------------------
@@ -1986,8 +2142,25 @@ def main() -> None:
     def api_gguf_launch(req: GgufLaunchRequest):
         if not llama_cpp_available():
             return JSONResponse({"error": "llama-server isn't installed/on PATH on this machine."}, status_code=400)
-        launch_llama_server(req.model_id, req.gguf_path)
+        launch_llama_server(req.model_id, req.gguf_path, req.draft_gguf_path)
         return {"status": "launching", "port": FT_SERVE_PORT}
+
+    @app.post("/api/spec_decode/start")
+    def api_spec_decode_start(req: SpecDecodeSweepRequest):
+        if not llama_cpp_available():
+            return JSONResponse({"error": "llama-server isn't installed/on PATH on this machine."}, status_code=400)
+        job_id = start_spec_decode_sweep(
+            req.target_model_id, req.target_gguf_path, [c.model_dump() for c in req.draft_candidates],
+        )
+        return {"job_id": job_id}
+
+    @app.get("/api/spec_decode/{job_id}")
+    def api_spec_decode_status(job_id: str):
+        with _spec_decode_jobs_lock:
+            job = _spec_decode_jobs.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "unknown job_id"}, status_code=404)
+        return job
 
     @app.post("/api/launch")
     def api_launch(req: LaunchRequest):

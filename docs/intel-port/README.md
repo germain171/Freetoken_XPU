@@ -1501,3 +1501,48 @@ recommended row and pre-labels it) and `get_cached_models()` (so "Open
 chat" on a multi-quant-cached repo opens the best-fitting one, not the
 smallest-by-convention default from Milestone 14) call it -- one function,
 same answer everywhere it matters.
+
+## Milestone 16 -- DONE: speculative-decoding prototype for the GGUF path, and a real deadlock caught while building it
+
+Prompted by comparing this project's benchmarking against
+[draftbench](https://github.com/alexziskind1/draftbench), a tool dedicated to
+exactly one question: which small "draft" model, run alongside a big
+"target" one, gives llama.cpp's speculative decoding the best speedup.
+`launch_llama_server()` now accepts an optional `draft_gguf_path`, passed
+straight to `llama-server --model-draft`. `run_spec_decode_sweep()` answers
+draftbench's question the same measure-don't-guess way the rest of this
+file does: launches the target alone for a baseline `/completion` request
+(reading llama-server's own `timings.predicted_per_second`), then once per
+candidate draft with `--model-draft` set, reading the same timings plus
+`draft_n`/`draft_n_accepted` for a real acceptance rate -- no separate
+bench script, llama-server already reports everything needed. `best` is
+only ever a draft that actually beat the baseline; returning "the fastest
+of the losers" would read as a recommendation to use a draft model that
+makes things worse. The search page's cached-GGUF-model card gets a
+"Speculative decoding..." panel listing every *other* cached GGUF model as
+a checkbox candidate (no separate download step -- reuses whatever's
+already on disk) and prints the same measured comparison inline.
+
+**A real, previously-undetected deadlock**: the first live test (a
+Qwen2.5-1.5B target with a Qwen2.5-0.5B draft, both real downloads) hung
+`launch_llama_server()` forever, and took `/api/launch/status` down with it
+(same `_serve_lock`). Cause: `_append_log()` acquires `_serve_lock` itself,
+and the draft-model log line was written from inside a block that already
+held that same non-reentrant lock -- a plain self-deadlock. Fixed by
+appending directly to `_serve_state["log_tail"]` instead of going through
+`_append_log()` there. Grepping for other callers found the *identical*
+bug already existed in `launch_ft_serve()`'s "using a previous benchmark's
+settings" log line, unnoticed since Milestone 9 introduced it -- meaning
+launching gpt-oss-20b, Qwen3-Coder-30B-A3B, or GLM-4.5-Air (every model
+with a persisted `optimal_configs.json` entry) had been silently hanging
+the whole launcher on every attempt. Fixed the same way. Both were only
+findable by actually driving the flow end-to-end against real models and
+noticing the launcher itself stopped responding, not by reading the code.
+
+Verified for real: with the fix, the sweep completed cleanly, `/api/launch/
+status` stayed responsive throughout, and the measured result was itself a
+correct instance of draftbench's own documented finding -- this test's
+target was already fast (~160 tok/s on real hardware, no CPU-offload
+needed), so the draft model made it 21-92% *slower* despite a genuinely
+good ~92% acceptance rate, and the tool correctly reported "no draft model
+beat the baseline" rather than recommending one anyway.
