@@ -1546,3 +1546,16 @@ target was already fast (~160 tok/s on real hardware, no CPU-offload
 needed), so the draft model made it 21-92% *slower* despite a genuinely
 good ~92% acceptance rate, and the tool correctly reported "no draft model
 beat the baseline" rather than recommending one anyway.
+
+**Follow-up**: that same testing session's repeated launches of the same
+model each produced their own `chore(verified-models): ... confirmed
+working` commit, auto-pushed to GitHub every time -- `record_verified_model`
+always bumped `verified_at` to the current timestamp before writing, so the
+file was never byte-identical to what's already committed and
+`_commit_and_push_verified`'s own diff check never had anything to skip.
+Fixed by reusing the existing entry (old timestamp included) whenever
+`weights_gb`/`fit`/`gpu`/`backend` are unchanged from what's already
+recorded, so relaunching an already-verified model on the same hardware
+writes nothing and pushes nothing. Verified: relaunching
+`Qwen/Qwen2.5-0.5B-Instruct` a second time logged "no change to push
+(already recorded identically)" and produced no new commit.

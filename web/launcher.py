@@ -1115,19 +1115,34 @@ def record_verified_model(model_id: str, model_path: str, hw: dict) -> str:
     try:
         weights_gb = _measure_weights_gb(model_path)
         free_vram_gb = hw.get("free_vram_gb", 0) if hw.get("available") else 0
-        entry = {
-            "id": model_id,
-            "weights_gb": weights_gb,
-            "fit": _classify_fit(weights_gb, free_vram_gb) if free_vram_gb else "unknown",
-            "gpu": hw.get("name"),
-            "backend": hw.get("backend"),
-            "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
+        fit = _classify_fit(weights_gb, free_vram_gb) if free_vram_gb else "unknown"
+        gpu = hw.get("name")
+        backend = hw.get("backend")
         with _verified_lock:
-            entries = [e for e in load_verified_models() if e.get("id") != model_id]
-            entries.append(entry)
-            entries.sort(key=lambda e: e["id"])
-            VERIFIED_MODELS_PATH.write_text(json.dumps(entries, indent=2) + "\n")
+            entries = load_verified_models()
+            existing = next((e for e in entries if e.get("id") == model_id), None)
+            # verified_at is expected to differ on every single relaunch of an
+            # already-verified model -- bumping it (and rewriting/committing the file)
+            # every time it does, even though nothing about the verification actually
+            # changed, was producing a duplicate "confirmed working" commit per launch.
+            # Reuse the existing entry (old timestamp included) when the facts that
+            # actually matter are unchanged, so _commit_and_push_verified's own
+            # byte-identical-diff check has something real to skip.
+            if existing and (existing.get("weights_gb"), existing.get("fit"), existing.get("gpu"), existing.get("backend")) == (weights_gb, fit, gpu, backend):
+                entry = existing
+            else:
+                entry = {
+                    "id": model_id,
+                    "weights_gb": weights_gb,
+                    "fit": fit,
+                    "gpu": gpu,
+                    "backend": backend,
+                    "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                entries = [e for e in entries if e.get("id") != model_id]
+                entries.append(entry)
+                entries.sort(key=lambda e: e["id"])
+                VERIFIED_MODELS_PATH.write_text(json.dumps(entries, indent=2) + "\n")
         push_result = _commit_and_push_verified(model_id)
         return f"Recorded {model_id} as verified ({entry['fit']}, {weights_gb} GB) -- {push_result}"
     except Exception as exc:  # noqa: BLE001 -- this must never take down a working server
