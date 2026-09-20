@@ -9,11 +9,11 @@
   },
   {
     "id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
-    "weights_gb": 0.39,
+    "weights_gb": 0.46,
     "fit": "comfortable",
     "gpu": "Intel(R) Arc(TM) Pro B60 Graphics",
     "backend": "xpu",
-    "verified_at": "2026-09-19T10:41:17Z"
+    "verified_at": "2026-09-20T23:41:53Z"
   },
   {
     "id": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
