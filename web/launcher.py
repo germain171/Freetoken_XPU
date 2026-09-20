@@ -1885,24 +1885,40 @@ _SPEC_DECODE_PROMPT = (
 _SPEC_DECODE_MAX_TOKENS = 128
 
 
-def _bench_llama_completion(prompt: str, max_tokens: int) -> dict:
+def _bench_llama_completion(prompt: str, max_tokens: int, retries: int = 3) -> dict:
     """One real generation request against whatever llama-server is currently
     running, reading its own /completion timings -- llama-server already reports
     tok/s and, when a draft model is attached, the raw accepted/proposed draft-token
-    counts, so there's no separate benchmark tool to write here."""
+    counts, so there's no separate benchmark tool to write here.
+
+    Retries on a connection error: confirmed live that /health can report ready a
+    moment before llama-server's listener is actually settled enough for a real
+    generation request, which surfaced as a real "[WinError 10054] An existing
+    connection was forcibly closed" failing the whole sweep on its very first
+    request. A transient reset right after startup, not a real failure worth
+    aborting for."""
     body = json.dumps({"prompt": prompt, "n_predict": max_tokens, "temperature": 0.0}).encode()
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{FT_SERVE_PORT}/completion", data=body,
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        data = json.loads(resp.read().decode())
-    timings = data.get("timings", {}) or {}
-    return {
-        "tok_s": timings.get("predicted_per_second"),
-        "draft_n": timings.get("draft_n"),
-        "draft_n_accepted": timings.get("draft_n_accepted"),
-    }
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{FT_SERVE_PORT}/completion", data=body,
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode())
+            timings = data.get("timings", {}) or {}
+            return {
+                "tok_s": timings.get("predicted_per_second"),
+                "draft_n": timings.get("draft_n"),
+                "draft_n_accepted": timings.get("draft_n_accepted"),
+            }
+        except OSError as exc:  # URLError and ConnectionResetError are both OSError subclasses
+            last_exc = exc
+            if attempt < retries - 1:
+                _append_log(f"/completion request failed ({exc}) -- retrying ({attempt + 2}/{retries})...")
+                time.sleep(2)
+    raise last_exc
 
 
 def _wait_llama_ready(timeout: float = 120) -> bool:

@@ -1559,3 +1559,18 @@ recorded, so relaunching an already-verified model on the same hardware
 writes nothing and pushes nothing. Verified: relaunching
 `Qwen/Qwen2.5-0.5B-Instruct` a second time logged "no change to push
 (already recorded identically)" and produced no new commit.
+
+**Follow-up 2**: driving the speculative-decoding panel end to end through
+the actual browser (not just direct API calls) reproduced the real failure
+this was prototyped against -- the very first sweep's baseline benchmark hit
+`[WinError 10054] An existing connection was forcibly closed`, failing the
+whole sweep on what turned out to be a one-off transient reset (a retry
+succeeded immediately). `_bench_llama_completion()` now retries up to 3
+times with a 2s pause on any `OSError` (covers both `URLError` and
+`ConnectionResetError`, both `OSError` subclasses), logging each retry to
+the same log_tail the UI already streams so a slow llama-server start isn't
+silently swallowed. Verified with 4 consecutive real sweeps after the fix
+(none happened to hit the reset again, but confirmed no regression) and
+confirmed the earlier verified-model dedup fix correctly still allows a
+genuinely different quant (Q4_K_M's real 0.46 GB vs an earlier Q2_K test's
+0.39 GB) to produce its own commit rather than treating it as a duplicate.
