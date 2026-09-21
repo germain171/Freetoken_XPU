@@ -529,6 +529,7 @@ def search_hub_models(query: str, hw: dict) -> list[dict]:
             "command": model_run_command(entry["id"], hw)
                 if supported is not False and not is_gguf else None,
             "optimal": get_optimal_config(hw.get("name"), entry["id"]) if probe["is_moe"] else None,
+            "optimal_draft": get_optimal_draft(hw.get("name"), entry["id"]) if is_gguf else None,
         })
     return out
 
@@ -544,6 +545,15 @@ def load_optimal_configs() -> dict:
 
 def get_optimal_config(gpu_name: str | None, model_id: str) -> dict | None:
     return load_optimal_configs().get(gpu_name or "", {}).get(model_id)
+
+
+def get_optimal_draft(gpu_name: str | None, model_id: str) -> dict | None:
+    """A persisted best speculative-decoding draft for this GGUF model on this GPU --
+    same optimal_configs.json store as the ft-serve extra_args entries, distinguished
+    by "engine": "llama_cpp" so the two shapes (CLI flags vs. a draft model) never get
+    confused for each other."""
+    entry = get_optimal_config(gpu_name, model_id)
+    return entry if entry and entry.get("engine") == "llama_cpp" else None
 
 
 def model_run_command(model_id: str, hw: dict | None = None) -> str:
@@ -819,7 +829,8 @@ def get_cached_models(hw: dict | None = None) -> dict[str, dict]:
                 continue
             if gguf_files:
                 variants = _group_gguf_files([f.file_path for f in gguf_files])
-                default = recommend_gguf_variant(variants, hw or detect_hardware())
+                hw = hw or detect_hardware()
+                default = recommend_gguf_variant(variants, hw)
                 default_variant = next((v for v in variants if v["label"] == default), variants[0])
                 out[repo.repo_id] = {
                     # The best-fitting already-downloaded quant (see recommend_gguf_variant)
@@ -830,6 +841,7 @@ def get_cached_models(hw: dict | None = None) -> dict[str, dict]:
                     "cache_dir": cache_dir or default_cache_dir(),
                     "engine": "llama_cpp",
                     "gguf_variants": variants,
+                    "optimal_draft": get_optimal_draft(hw.get("name"), repo.repo_id),
                 }
             else:
                 out[repo.repo_id] = {
@@ -1831,11 +1843,26 @@ def _llama_server_monitor(proc: subprocess.Popen, model_id: str, gguf_path: str,
             _serve_state["status"] = "error"
 
 
-def launch_llama_server(model_id: str, gguf_path: str, draft_gguf_path: str | None = None) -> None:
+def launch_llama_server(
+    model_id: str, gguf_path: str, draft_gguf_path: str | None = None, use_persisted_draft: bool = True,
+) -> None:
+    """use_persisted_draft=False is for run_spec_decode_sweep's own baseline launch --
+    the whole point of that measurement is "no draft", so it must not silently apply a
+    previously-found one. Every other caller (opening chat, /api/gguf_launch with no
+    explicit draft) wants the persisted best draft auto-applied, the same way
+    launch_ft_serve auto-applies a persisted extra_args."""
     llama_server_exe = llama_cpp_available()
     if not llama_server_exe:
         raise RuntimeError("llama-server isn't installed/on PATH on this machine.")
     hw_before_load = detect_hardware()
+    persisted_draft = None
+    if draft_gguf_path is None and use_persisted_draft:
+        candidate = get_optimal_draft(hw_before_load.get("name"), model_id)
+        # The draft file may have been deleted since it was found -- fall back to no
+        # draft rather than crashing llama-server with a missing --model-draft path.
+        if candidate and Path(candidate.get("draft_gguf_path", "")).is_file():
+            draft_gguf_path = candidate["draft_gguf_path"]
+            persisted_draft = candidate
     with _serve_lock:
         _stop_current_serve_locked()
         _serve_state["status"] = "loading"
@@ -1855,7 +1882,13 @@ def launch_llama_server(model_id: str, gguf_path: str, draft_gguf_path: str | No
             # Appended directly, not via _append_log() -- that takes _serve_lock itself,
             # and this block already holds it (non-reentrant: calling _append_log() here
             # deadlocked every draft-model launch on the first real test of this path).
-            _serve_state["log_tail"].append(f"Using {draft_gguf_path} as a speculative-decoding draft model.")
+            if persisted_draft:
+                _serve_state["log_tail"].append(
+                    f"Using the draft model found by a previous speculative-decoding sweep "
+                    f"({persisted_draft.get('draft_model_id')}, {persisted_draft.get('speedup_pct')}% vs baseline)."
+                )
+            else:
+                _serve_state["log_tail"].append(f"Using {draft_gguf_path} as a speculative-decoding draft model.")
         proc = subprocess.Popen(
             args,
             cwd=str(REPO_ROOT),
@@ -1939,10 +1972,15 @@ def _run_spec_decode_sweep(job_id: str, target_model_id: str, target_gguf_path: 
         with _spec_decode_jobs_lock:
             _spec_decode_jobs[job_id]["log"].append(text)
 
+    hw = detect_hardware()
+    gpu_name = hw.get("name") or "unknown-gpu"
     try:
         results = []
         log(f"Baseline: {target_model_id}, no draft...")
-        launch_llama_server(target_model_id, target_gguf_path)
+        # use_persisted_draft=False: this measurement's entire point is "no draft" --
+        # auto-applying an earlier sweep's winning draft here would corrupt the very
+        # baseline every subsequent speedup_pct in this run is computed against.
+        launch_llama_server(target_model_id, target_gguf_path, use_persisted_draft=False)
         if not _wait_llama_ready():
             raise RuntimeError("target model failed to start on its own -- can't benchmark a draft against it")
         baseline = _bench_llama_completion(_SPEC_DECODE_PROMPT, _SPEC_DECODE_MAX_TOKENS)
@@ -1968,7 +2006,7 @@ def _run_spec_decode_sweep(job_id: str, target_model_id: str, target_gguf_path: 
                 )
                 results.append({
                     "draft": cand["model_id"], "label": cand["label"], "tok_s": tok_s,
-                    "speedup_pct": speedup, "acceptance_rate": accept_rate,
+                    "speedup_pct": speedup, "acceptance_rate": accept_rate, "gguf_path": cand["gguf_path"],
                 })
                 suffix = f" ({speedup:+.1f}% vs baseline, {accept_rate:.0%} accepted)" if speedup is not None and accept_rate is not None else ""
                 log(f"  {cand['label']}: {tok_s} tok/s{suffix}")
@@ -1988,7 +2026,26 @@ def _run_spec_decode_sweep(job_id: str, target_model_id: str, target_gguf_path: 
             _spec_decode_jobs[job_id]["results"] = results
             _spec_decode_jobs[job_id]["best"] = best
         if best:
-            log(f"Best: {best['label']} ({best['speedup_pct']:+.1f}%)")
+            # Persisted the same way ft serve's CPU-thread sweep is (optimal_configs.json,
+            # keyed by gpu name -> model_id) so this result feeds the same "found once,
+            # applied automatically from then on" loop -- launch_llama_server picks this
+            # up on its own the next time this model opens, and the search page can show
+            # it inline instead of requiring a re-run every visit.
+            entry = {
+                "engine": "llama_cpp",
+                "draft_model_id": best["draft"],
+                "draft_gguf_path": best["gguf_path"],
+                "draft_label": best["label"],
+                "decode_tok_s": best["tok_s"],
+                "speedup_pct": best["speedup_pct"],
+                "acceptance_rate": best["acceptance_rate"],
+                "found_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            all_configs = load_optimal_configs()
+            all_configs.setdefault(gpu_name, {})[target_model_id] = entry
+            OPTIMAL_CONFIGS_PATH.write_text(json.dumps(all_configs, indent=2) + "\n")
+            push_result = _commit_and_push_optimal(target_model_id)
+            log(f"Best: {best['label']} ({best['speedup_pct']:+.1f}%) -- {push_result}")
         else:
             log("No draft model beat the baseline on this hardware -- speculative decoding isn't worth it here.")
     except Exception as exc:  # noqa: BLE001 -- surfaced to the UI, not swallowed

@@ -1574,3 +1574,43 @@ silently swallowed. Verified with 4 consecutive real sweeps after the fix
 confirmed the earlier verified-model dedup fix correctly still allows a
 genuinely different quant (Q4_K_M's real 0.46 GB vs an earlier Q2_K test's
 0.39 GB) to produce its own commit rather than treating it as a duplicate.
+
+## Milestone 17 -- DONE: speculative decoding joins the optimal-settings flow, not a side feature
+
+The prototype (Milestone 16) measured a real speedup (or lack of one) but
+threw the result away after showing it once -- every reopen meant re-running
+the sweep. Brought into the same "found once, applied automatically after
+that" loop `launch_ft_serve`'s CPU-thread sweep already uses:
+
+- `run_spec_decode_sweep()` now persists a real win to `optimal_configs.json`
+  (`{"engine": "llama_cpp", "draft_model_id", "draft_gguf_path", "decode_tok_s",
+  "speedup_pct", "acceptance_rate", "found_at"}`), keyed by gpu name -> target
+  model_id, same store and same auto-commit-and-push helper the ft-serve side
+  already uses (`_commit_and_push_optimal`, unchanged -- it only ever cared
+  about the file path and a commit message, not the shape inside).
+- `launch_llama_server()` takes a new `use_persisted_draft` flag (default
+  True): with no explicit `draft_gguf_path`, it looks up a persisted winner
+  for this model+GPU and applies it automatically, the same way
+  `launch_ft_serve` auto-applies persisted `extra_args` -- but falls back to
+  no draft if that file's been deleted since it was found, rather than
+  crashing `llama-server` on a missing `--model-draft` path. The sweep's own
+  baseline launch passes `use_persisted_draft=False` explicitly: measuring
+  "no draft" is the entire point of that one call, so it must never silently
+  apply an earlier sweep's winner to itself.
+- The search page's cached-GGUF-model card shows a persisted win inline
+  ("Optimal settings found: 0.5B Q4_K_M as a speculative-decoding draft --
+  220.5 tok/s (+30.2%)..."), and the panel's button reads "Find optimal
+  settings" or "Re-run optimal-settings search" depending on whether one's
+  already on file -- matching the MoE thread-sweep button's exact wording
+  and behavior. The candidate checklist is now pre-checked (every other
+  cached GGUF model, by default) so the common case is one click, not a
+  manual selection every time.
+
+Verified end to end: real sweep against the same fast local target found
+(correctly) that no draft beat baseline and persisted nothing; a synthetic
+winning entry written directly to `optimal_configs.json` (to exercise the
+"found" path without needing a slow enough real target model on hand)
+rendered the inline note and the "Re-run" label correctly, and a plain
+`/api/gguf_launch` call with no `draft_gguf_path` picked it up automatically
+-- confirmed via the actual `llama-server` process's command line showing
+`--model-draft` set to the persisted path, unprompted.

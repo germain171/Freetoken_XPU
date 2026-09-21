@@ -687,6 +687,17 @@
           info.appendChild(variantNote);
         }
 
+        if (cached.engine === "llama_cpp" && cached.optimal_draft) {
+          var draftNote = document.createElement("div");
+          draftNote.className = "model-note";
+          draftNote.style.color = "var(--good)";
+          draftNote.textContent = "Optimal settings found: " + cached.optimal_draft.draft_label + " as a " +
+            "speculative-decoding draft -- " + cached.optimal_draft.decode_tok_s.toFixed(1) + " tok/s (" +
+            (cached.optimal_draft.speedup_pct >= 0 ? "+" : "") + cached.optimal_draft.speedup_pct.toFixed(1) +
+            "% vs no draft). Applied automatically next time this model opens.";
+          info.appendChild(draftNote);
+        }
+
         if (cached.engine === "llama_cpp") {
           var otherGguf = Object.keys(cachedMap).filter(function (id) {
             return id !== m.id && cachedMap[id].engine === "llama_cpp";
@@ -907,6 +918,7 @@
       var cb = document.createElement("input");
       cb.type = "checkbox";
       cb.value = id;
+      cb.checked = true; // one click covers the common case -- test every other cached GGUF model
       var span = document.createElement("span");
       span.className = "mono";
       span.textContent = id + " · ~" + cachedMap[id].size_gb + " GB";
@@ -916,9 +928,10 @@
       checks.push(cb);
     });
 
+    var runBtnLabel = cached.optimal_draft ? "Re-run optimal-settings search" : "Find optimal settings";
     var runBtn = document.createElement("button");
     runBtn.className = "btn";
-    runBtn.textContent = "Run sweep";
+    runBtn.textContent = runBtnLabel;
     runBtn.style.alignSelf = "flex-start";
     var resultsBox = document.createElement("div");
     resultsBox.className = "log-box mono";
@@ -961,9 +974,17 @@
                 if (r.acceptance_rate != null) line += ", " + (r.acceptance_rate * 100).toFixed(0) + "% accepted";
                 return line;
               }).join("\n") + "\n\n" + (job.best
-                ? "Best: " + job.best.label + " (" + job.best.speedup_pct.toFixed(1) + "%)"
+                ? "Best: " + job.best.label + " (" + job.best.speedup_pct.toFixed(1) + "%) -- saved as this " +
+                  "model's optimal settings, applied automatically next time it opens."
                 : "No draft beat the baseline -- not worth it for this model on this hardware.");
             }
+            // Persisted server-side (optimal_configs.json) when a draft won -- refresh
+            // and re-render so the card's "Optimal settings found" note and the button's
+            // re-run label reflect it without a full page reload.
+            await loadCached();
+            await loadRecommendations();
+            await loadMoeModels();
+            if (els.searchResults.children.length) runSearch();
             break;
           }
         }
@@ -971,7 +992,7 @@
         resultsBox.textContent = "Error: " + err.message;
       }
       runBtn.disabled = false;
-      runBtn.textContent = "Run sweep";
+      runBtn.textContent = runBtnLabel;
     });
 
     container.appendChild(runBtn);
