@@ -12,7 +12,7 @@
 
 > This is the original [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken)
 > README, kept here unmodified (including its logo) for attribution. This repository is
-> [Freetoken_XPU](https://github.com/germain171/Freetoken_XPU), a private fork adapting
+> [Freetoken_XPU](https://github.com/germain171/Freetoken_XPU), a fork adapting
 > the engine to Intel Arc (XPU) hardware — see [README.md](README.md) for this fork's own
 > notes, and [GETTING_STARTED.md](GETTING_STARTED.md) for its install/run instructions.
 

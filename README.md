@@ -9,7 +9,7 @@
 └────────────────────────────────────────────────────────────────┘
 ```
 
-**Freetoken_XPU** is a private fork of
+**Freetoken_XPU** is a fork of
 [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken), an
 edge-native MoE serving engine, adapted to run on Intel Arc GPUs (XPU)
 instead of only NVIDIA CUDA. All of the underlying engine design is the

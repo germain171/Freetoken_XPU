@@ -1,6 +1,6 @@
 # Intel backend exploration — working notes
 
-Private fork ([Freetoken_XPU](https://github.com/germain171/Freetoken_XPU)) exploring whether
+Fork ([Freetoken_XPU](https://github.com/germain171/Freetoken_XPU)) exploring whether
 FreeToken's engine can run on Intel GPUs (Arc B-series and up), starting from the Triton
 fallback path. See the main README's fork notice and the upstream project/paper for what
 this *isn't* — none of the core engine design here is ours.
